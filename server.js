@@ -9,35 +9,81 @@ const multer = require("multer");
 const { getLang, getCopy, withLang } = require("./lib/i18n");
 const { db, rootDir, uploadDir, getMetaInt, incrementMeta } = require("./lib/store");
 const { attachLiveHub, broadcastToChannel, getLiveViewerCount, computeSejbometer } = require("./lib/liveHub");
+const {
+  allow, checkPassword, clearSessionCookie, clientIp, isAdmin, isSameOrigin, rateLimit, safeEqual, setSessionCookie
+} = require("./lib/security");
 
 const VERSION = require("./package.json").version;
 const PORT = Number(process.env.PORT || 3030);
-const SITE_URL = process.env.SITE_URL || `http://localhost:${PORT}`;
-const SITE_NAME = process.env.SITE_NAME || "";
 const RTMP_PUBLIC_URL = process.env.RTMP_PUBLIC_URL || "";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "sejbosejbo";
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+const CLIP_UPLOAD_LIMIT_MB = Number(process.env.CLIP_UPLOAD_LIMIT_MB) || 250;
 
 const app = express();
 const server = http.createServer(app);
-attachLiveHub(server);
 
 app.disable("x-powered-by");
+// Read the visitor address from X-Forwarded-For only when the proxy is on a private network
+app.set("trust proxy", process.env.TRUST_PROXY || "loopback, linklocal, uniquelocal");
+attachLiveHub(server, (req) => clientIp(req, app.get("trust proxy fn")));
+
+app.use((req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && !isSameOrigin(req)) {
+    return res.status(403).json({ error: "Cross-site request blocked" });
+  }
+  next();
+});
 app.use(compression());
-app.use(express.urlencoded({ extended: true, limit: "5mb" }));
-app.use(express.json({ limit: "5mb" }));
+app.use(express.urlencoded({ extended: false, limit: "100kb" }));
+app.use(express.json({ limit: "1mb" }));
 app.use("/public", express.static(path.join(rootDir, "public"), { maxAge: "1h" }));
-app.use("/uploads", express.static(uploadDir, { maxAge: "7d" }));
+app.use("/uploads", express.static(uploadDir, {
+  maxAge: "7d",
+  // Visitor files must never run as a page on this site
+  setHeaders: (res) => res.set("Content-Security-Policy", "default-src 'none'; media-src 'self'; sandbox")
+}));
+
+function requireAdmin(req, res, next) {
+  res.set("Cache-Control", "no-store");
+  if (isAdmin(req)) return next();
+  if (req.method !== "GET") return res.status(401).json({ error: "Login required" });
+  res.redirect(withLang(req, `/login?next=${encodeURIComponent(req.originalUrl)}`));
+}
+app.use(["/admin", "/studio", "/browse/create"], requireAdmin);
+
+const VIDEO_TYPES = { ".mp4": "mp4", ".mov": "mp4", ".webm": "webm" };
+
+function videoExt(file) {
+  return path.extname(file.originalname || "").toLowerCase();
+}
+
+// Check the actual file contents, because the name and type are chosen by the uploader
+function isRealVideo(file) {
+  const head = Buffer.alloc(12);
+  const fd = fs.openSync(file.path, "r");
+  try {
+    fs.readSync(fd, head, 0, 12, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return VIDEO_TYPES[videoExt(file)] === "webm"
+    ? head.readUInt32BE(0) === 0x1a45dfa3
+    : head.toString("latin1", 4, 8) === "ftyp";
+}
 
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, uploadDir),
     filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || "").toLowerCase() || ".mp4";
-      cb(null, `clip_${Date.now()}_${crypto.randomBytes(4).toString("hex")}${ext}`);
+      cb(null, `clip_${Date.now()}_${crypto.randomBytes(4).toString("hex")}${videoExt(file)}`);
     }
   }),
-  limits: { fileSize: 250 * 1024 * 1024 }
+  fileFilter: (_req, file, cb) => {
+    if (VIDEO_TYPES[videoExt(file)]) return cb(null, true);
+    cb(Object.assign(new Error("Only MP4, MOV and WebM videos are allowed"), { status: 400 }));
+  },
+  limits: { fileSize: CLIP_UPLOAD_LIMIT_MB * 1024 * 1024, files: 1 }
 });
 
 // Cache-busting asset hash (same pattern as sejbosejbo.fyi)
@@ -92,6 +138,14 @@ function getAllChannels() {
     sejbometer: computeSejbometer(ch),
     tagsList: (() => { try { return JSON.parse(ch.tags || "[]"); } catch { return []; } })()
   }));
+}
+
+// Channel rows contain the secret stream key, so the public API lists its fields explicitly
+function publicChannel(ch) {
+  const { slug, name, title, category, tagsList, avatar_color, banner_accent, bio, is_live, stream_mode, synth_preset,
+    hls_url, followers, sejbo_up, sejbo_down, slow_mode_sec, pinned_message, started_at, tags, viewers, sejbometer } = ch;
+  return { slug, name, title, category, tags, tagsList, avatar_color, banner_accent, bio, is_live, stream_mode, synth_preset,
+    hls_url, followers, sejbo_up, sejbo_down, slow_mode_sec, pinned_message, started_at, viewers, sejbometer };
 }
 
 function getStats(req) {
@@ -481,6 +535,55 @@ function renderStreamPage(req, res, slug) {
   }));
 }
 
+// --- ADMIN LOGIN (/login) ---------------------------------------------------
+function safeNext(value) {
+  const next = String(value || "");
+  return /^\/(admin|studio|browse)(?:[/?]|$)/.test(next) ? next : "/admin";
+}
+
+function renderLogin(req, res, next, error = "") {
+  const t = getCopy(req);
+  const body = `
+    <div class="brutal-box" style="max-width:460px;margin:32px auto;">
+      <h2>🛡️ ${t.loginHeading}</h2>
+      ${error ? `<p role="alert" style="font-weight:900;color:var(--bad);">${escapeHtml(error)}</p>` : ""}
+      <form method="POST" action="${withLang(req, "/login")}" style="display:grid;gap:12px;">
+        <input type="hidden" name="next" value="${escapeHtml(next)}">
+        <label><b>${t.loginPassword}</b><input type="password" name="password" required autofocus autocomplete="current-password"></label>
+        <button type="submit" class="btn-pink">${t.loginButton}</button>
+      </form>
+    </div>
+  `;
+  res.set("Cache-Control", "no-store");
+  res.send(layout({ title: t.loginHeading, body, req, activeNav: "admin" }));
+}
+
+app.get("/login", (req, res) => {
+  const next = safeNext(req.query.next);
+  if (isAdmin(req)) return res.redirect(next);
+  renderLogin(req, res, next);
+});
+
+app.post("/login", (req, res) => {
+  const t = getCopy(req);
+  const next = safeNext(req.body.next);
+  if (!allow(`login:${req.ip}`, 10, 15 * 60000)) {
+    res.status(429);
+    return renderLogin(req, res, next, t.loginTooMany);
+  }
+  if (!checkPassword(req.body.password || "")) {
+    res.status(401);
+    return renderLogin(req, res, next, t.loginWrong);
+  }
+  setSessionCookie(req, res);
+  res.redirect(303, next);
+});
+
+app.post("/logout", (req, res) => {
+  clearSessionCookie(req, res);
+  res.redirect(303, "/");
+});
+
 app.get("/", (req, res) => renderStreamPage(req, res, "sejbosejbo"));
 app.get("/live/:slug", (req, res) => renderStreamPage(req, res, req.params.slug));
 
@@ -521,7 +624,7 @@ app.get("/browse", (req, res) => {
       `).join("")}
     </div>
 
-    <div class="brutal-box" style="margin-top:32px;max-width:720px;margin-inline:auto;">
+    ${isAdmin(req) ? `<div class="brutal-box" style="margin-top:32px;max-width:720px;margin-inline:auto;">
       <h2>➕ CREATE A NEW SEJBOSEJBO CHANNEL</h2>
       <p>Spin up your own chaotic stream room on this server with its own OBS stream key and Sejbometer.</p>
       <form method="POST" action="/browse/create" style="display:grid;gap:12px;">
@@ -543,7 +646,7 @@ app.get("/browse", (req, res) => {
         </div>
         <button type="submit" class="btn-pink">🚀 LAUNCH CHANNEL</button>
       </form>
-    </div>
+    </div>` : ""}
   `;
 
   res.send(layout({ title: t.browseHeading, body, req, activeNav: "browse" }));
@@ -634,7 +737,11 @@ app.get("/clips", (req, res) => {
   res.send(layout({ title: t.clipsHeading, body, req, activeNav: "clips" }));
 });
 
-app.post("/clips/upload", upload.single("video"), (req, res) => {
+app.post("/clips/upload", rateLimit("upload", 5, 10 * 60000), upload.single("video"), (req, res) => {
+  if (req.file && !isRealVideo(req.file)) {
+    fs.rmSync(req.file.path, { force: true });
+    return res.status(400).send("That file is not a real MP4, MOV or WebM video.");
+  }
   const title = String(req.body.title || "Untitled Sejbosejbo Clip").trim().slice(0, 120);
   const slug = String(req.body.channel_slug || "sejbosejbo");
   const ch = db.prepare("SELECT * FROM channels WHERE slug = ?").get(slug);
@@ -716,7 +823,7 @@ app.get("/clip/:id", (req, res) => {
   res.send(layout({ title: clip.title, body, req, activeNav: "clips" }));
 });
 
-app.post("/clip/:id/comment", (req, res) => {
+app.post("/clip/:id/comment", rateLimit("comment", 10, 60000), (req, res) => {
   const id = Number(req.params.id);
   const author = String(req.body.author || "AnonSejbo").trim().slice(0, 28) || "AnonSejbo";
   const body = String(req.body.body || "").trim().slice(0, 400);
@@ -825,11 +932,11 @@ app.get("/studio", (req, res) => {
           <div style="display:grid;gap:10px;">
             <div>
               <b style="font-size:14px;">${t.rtmpUrlLabel}:</b>
-              <div class="code-box">rtmp://${escapeHtml(req.hostname || "localhost")}:1935/live</div>
+              <div class="code-box">${escapeHtml(RTMP_PUBLIC_URL || `rtmp://${req.hostname || "localhost"}:1935/live`)}</div>
             </div>
             <div>
               <b style="font-size:14px;">${t.streamKeyLabel} (${escapeHtml(channel.slug)}):</b>
-              <div class="code-box">${escapeHtml(channel.stream_key)}</div>
+              <div class="code-box">${escapeHtml(`${channel.slug}?key=${channel.stream_key}`)}</div>
             </div>
           </div>
 
@@ -869,7 +976,8 @@ app.post("/studio/update", (req, res) => {
   const title = String(req.body.title || "").trim().slice(0, 140);
   const category = String(req.body.category || "Just Sejbosejbo").trim().slice(0, 48);
   const pinned = String(req.body.pinned_message || "").trim().slice(0, 200);
-  const hlsUrl = String(req.body.hls_url || "").trim().slice(0, 300);
+  const hlsInput = String(req.body.hls_url || "").trim().slice(0, 300);
+  const hlsUrl = /^https?:\/\//i.test(hlsInput) ? hlsInput : "";
 
   db.prepare(`
     UPDATE channels
@@ -956,6 +1064,7 @@ app.get("/admin", (req, res) => {
   const body = `
     <div class="section-head">
       <h2>🛡️ SEJBOSEJBO.TV ADMIN & MODERATION</h2>
+      <form method="POST" action="/logout"><button type="submit" class="btn-hot">🚪 ${getCopy(req).logout}</button></form>
     </div>
     <div class="studio-grid">
       <div class="brutal-box">
@@ -1023,6 +1132,10 @@ app.post("/admin/channel-action", (req, res) => {
 
 app.post("/admin/delete-clip", (req, res) => {
   const id = Number(req.body.id);
+  const clip = db.prepare("SELECT filename FROM clips WHERE id = ?").get(id);
+  if (clip?.filename) fs.rmSync(path.join(uploadDir, path.basename(clip.filename)), { force: true });
+  db.prepare("DELETE FROM clip_votes WHERE clip_id = ?").run(id);
+  db.prepare("DELETE FROM clip_comments WHERE clip_id = ?").run(id);
   db.prepare("DELETE FROM clips WHERE id = ?").run(id);
   res.redirect("/admin");
 });
@@ -1039,15 +1152,27 @@ app.get("/api/v1/status", (_req, res) => {
     streamTitle: main?.title || "SEJBOSEJBO.TV",
     sejbometer: main?.sejbometer || 100,
     version: VERSION,
-    channels
+    channels: channels.map(publicChannel)
   });
 });
 
 app.get("/api/v1/channels", (_req, res) => {
-  res.json({ channels: getAllChannels() });
+  res.json({ channels: getAllChannels().map(publicChannel) });
 });
 
-app.post("/api/v1/channels/:slug/vote", (req, res) => {
+// MediaMTX asks here before accepting an OBS stream (authMethod: http). Watching is public.
+app.post("/api/v1/ingest/auth", (req, res) => {
+  const { action, path: streamPath, query } = req.body || {};
+  if (action === "read" || action === "playback") return res.sendStatus(200);
+  const slug = String(streamPath || "").match(/^live\/([a-z0-9_-]+)$/)?.[1];
+  const ch = action === "publish" && slug
+    ? db.prepare("SELECT stream_key FROM channels WHERE slug = ?").get(slug)
+    : null;
+  const key = new URLSearchParams(String(query || "")).get("key") || "";
+  res.sendStatus(ch && safeEqual(key, ch.stream_key) ? 200 : 401);
+});
+
+app.post("/api/v1/channels/:slug/vote", rateLimit("vote", 30, 60000), (req, res) => {
   const slug = req.params.slug;
   const dir = req.body?.direction === "down" ? "down" : "up";
   if (dir === "up") {
@@ -1068,7 +1193,7 @@ app.post("/api/v1/channels/:slug/vote", (req, res) => {
   res.json({ ok: true, sejbometer, sejboUp: ch.sejbo_up, sejboDown: ch.sejbo_down });
 });
 
-app.post("/api/v1/polls/:id/vote", (req, res) => {
+app.post("/api/v1/polls/:id/vote", rateLimit("poll", 10, 60000), (req, res) => {
   const id = Number(req.params.id);
   const opt = req.body?.option === "b" ? "b" : "a";
   if (opt === "a") {
@@ -1083,14 +1208,13 @@ app.post("/api/v1/polls/:id/vote", (req, res) => {
   res.json({ ok: true, poll });
 });
 
-app.post("/api/v1/clips/instant", (req, res) => {
+app.post("/api/v1/clips/instant", rateLimit("clip", 5, 60000), (req, res) => {
   const slug = String(req.body?.channel_slug || "sejbosejbo");
   const ch = db.prepare("SELECT * FROM channels WHERE slug = ?").get(slug);
   const title = String(req.body?.title || "Instant Sejbosejbo Clip").trim().slice(0, 120);
   const creator = String(req.body?.creator || "AnonSejbo").trim().slice(0, 32);
-  const posterData = String(req.body?.poster_data || "").startsWith("data:image/")
-    ? String(req.body.poster_data).slice(0, 500000)
-    : "";
+  const poster = String(req.body?.poster_data || "");
+  const posterData = poster.length <= 500000 && /^data:image\/(jpeg|png|webp);base64,[\w+/=]+$/.test(poster) ? poster : "";
 
   const info = db.prepare(`
     INSERT INTO clips (
@@ -1110,7 +1234,7 @@ app.post("/api/v1/clips/instant", (req, res) => {
   res.json({ ok: true, id: Number(info.lastInsertRowid), clipUrl: `/clip/${info.lastInsertRowid}` });
 });
 
-app.post("/api/v1/clips/:id/vote", (req, res) => {
+app.post("/api/v1/clips/:id/vote", rateLimit("clipvote", 30, 60000), (req, res) => {
   const clipId = Number(req.params.id);
   const deviceId = String(req.get("X-Device-Id") || "anon").slice(0, 64);
   const value = [1, -1, 0].includes(Number(req.body?.value)) ? Number(req.body.value) : 0;
@@ -1131,9 +1255,17 @@ app.post("/api/v1/clips/:id/vote", (req, res) => {
   res.json({ ok: true, id: clipId, upvotes: up, downvotes: down });
 });
 
-app.post("/api/v1/cap/worship", (_req, res) => {
+app.post("/api/v1/cap/worship", rateLimit("worship", 60, 60000), (_req, res) => {
   const count = incrementMeta("cap_worships", 1, 4209);
   res.json({ ok: true, count });
+});
+
+// Never show stack traces to visitors
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status || (err.code === "LIMIT_FILE_SIZE" ? 413 : err instanceof multer.MulterError ? 400 : 500);
+  if (status >= 500) console.error(err);
+  res.status(status).send(status >= 500 ? "Something broke. Very Sejbosejbo." : escapeHtml(err.message));
 });
 
 server.listen(PORT, () => {

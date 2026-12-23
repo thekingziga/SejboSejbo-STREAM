@@ -602,6 +602,8 @@ document.querySelectorAll("[data-synth-canvas]").forEach(attachSynthCanvas);
         if (mainCanvas && mainCanvas._triggerGlitch) {
           mainCanvas._triggerGlitch(`${data.message.author}: ${data.message.body}`);
         }
+      } else if (data.type === "system") {
+        appendChatMessage({ author: "SYSTEM", color: "#ff7a2f", body: data.text });
       } else if (data.type === "meter") {
         updateMeterUI(data.sejbometer, data.sejboUp, data.sejboDown);
         if (data.sejbometer >= 95) {

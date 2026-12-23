@@ -49,7 +49,7 @@ cp .env.example .env
 ```
 
 Open `.env` and customize your settings:
-- `ADMIN_PASSWORD`: Secret password for `/admin`.
+- `ADMIN_PASSWORD`: Secret password for `/admin`, `/studio` and creating channels. If you keep the example value, the server ignores it and prints a random password in its log (`docker compose logs stream`).
 - `SESSION_SECRET`: Long random string for session signing.
 - `SITE_URL`: Canonical public URL of your instance (e.g. `https://tv.yourdomain.com` or `http://localhost:3030`).
 
@@ -72,7 +72,7 @@ Open `http://localhost:3030` in your browser!
 ## 🎥 Streaming with OBS Studio or Browser Studio
 
 ### Option A: Browser Go-Live Studio (No extra software needed)
-1. Open `http://localhost:3030/studio`.
+1. Open `http://localhost:3030/studio` and log in with your `ADMIN_PASSWORD`.
 2. Choose **📷 Webcam + Mic**, **🖥️ Share Screen**, or **🎛️ Test Signal Synth**.
 3. Set your target channel and lower-third banner text, then click **🔴 GO LIVE NOW**.
 
@@ -81,11 +81,13 @@ Open `http://localhost:3030` in your browser!
 2. Copy your channel's **Stream Key** from `http://localhost:3030/studio`.
 3. In **OBS Studio → Settings → Stream**:
    - **Server**: `rtmp://localhost:1935/live`
-   - **Stream Key**: `<your_stream_key>`
+   - **Stream Key**: the full value from `/studio`, which looks like `<channel>?key=<secret>`
 4. In `/studio`, set the channel's **External HLS (.m3u8) Playback URL** to:
    ```text
-   http://localhost:8888/live/<your_stream_key>/index.m3u8
+   http://localhost:8888/live/<channel>/index.m3u8
    ```
+
+> **Upgrading from 1.1.0 or older?** Stream keys used to be readable through the public API. Press **New Stream Key** for every channel in `/admin`, then update the OBS stream key and the HLS URL as shown above.
 
 ---
 
@@ -114,8 +116,9 @@ All settings are configured via environment variables in `.env`:
 | `SITE_NAME` | `SEJBOSEJBO.TV` | Site title shown in browser tabs and headers. |
 | `PORT` | `3030` | Internal port Express & WebSocket listen on. |
 | `HOST_PORT` | `3030` | Host port mapped by Docker Compose. |
-| `ADMIN_PASSWORD` | `change-this-password` | Password for `/admin` moderation actions. |
-| `SESSION_SECRET` | *(random)* | Secret key used to sign session cookies. |
+| `ADMIN_PASSWORD` | *(random, printed in the log)* | Password for `/admin`, `/studio` and creating channels. |
+| `SESSION_SECRET` | *(random)* | Secret key used to sign session cookies. If unset, everyone is logged out on restart. |
+| `TRUST_PROXY` | `loopback, linklocal, uniquelocal` | Reverse proxies whose `X-Forwarded-For` is trusted for rate limits. |
 | `SITE_TIMEZONE` | `Europe/Ljubljana` | Timezone for timestamps and uptime formatting. |
 | `RTMP_PUBLIC_URL` | `rtmp://localhost:1935/live` | Public RTMP ingest server URL displayed in `/studio`. |
 | `DEFAULT_HLS_URL` | *(empty)* | Optional default `.m3u8` stream URL for the flagship channel. |

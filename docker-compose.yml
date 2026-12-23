@@ -14,12 +14,19 @@ services:
       - uploads_data:/app/uploads
 
   # Optional RTMP/HLS ingest relay for OBS Studio / Streamlabs:
-  # Point OBS Server to: rtmp://localhost:1935/live
-  # And set the channel's HLS URL in /studio to: http://localhost:8888/live/<stream_key>/index.m3u8
+  # OBS Server:     rtmp://localhost:1935/live
+  # OBS Stream Key: copy it from /studio (looks like <channel>?key=<secret>)
+  # Channel HLS URL in /studio: http://localhost:8888/live/<channel>/index.m3u8
   rtmp-hls-relay:
     image: bluenviron/mediamtx:latest
     container_name: sejbosejbo-rtmp
     restart: unless-stopped
+    depends_on:
+      - stream
+    environment:
+      # The site checks the stream key, so strangers cannot publish to your channels
+      MTX_AUTHMETHOD: http
+      MTX_AUTHHTTPADDRESS: http://stream:3030/api/v1/ingest/auth
     ports:
       - "1935:1935"
       - "8888:8888"

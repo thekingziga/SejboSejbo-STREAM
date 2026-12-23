@@ -2,6 +2,8 @@
 
 `sejbosejbo-live` exposes a clean JSON API under `/api/v1` and a real-time WebSocket hub at `/ws` for companion apps (`sejbosejbo-app`), OBS browser docks, and Owncast-compatible widgets.
 
+Write endpoints are rate limited per IP address and answer `429` when the limit is hit. Browser requests from another website are refused with `403`.
+
 ---
 
 ## 📡 Status & Channels
@@ -68,14 +70,21 @@ Increments the persisted global Bottle Cap worship counter on `/sweat`.
 
 ---
 
+## 🔑 Stream Ingest
+
+### `POST /api/v1/ingest/auth`
+Called by MediaMTX (`authMethod: http`) before it accepts a stream. Answers `200` when `action` is `publish`, `path` is `live/<channel>` and `query` contains that channel's `key`; otherwise `401`. Reading is always allowed.
+
+---
+
 ## ⚡ WebSocket Protocol (`/ws?channel=<slug>`)
 
-Connect to `ws://<host>/ws?channel=sejbosejbo` (add `&role=broadcaster` when streaming frames from `/studio`).
+Connect to `ws://<host>/ws?channel=sejbosejbo` (add `&role=broadcaster` when streaming frames from `/studio`; this needs an admin login cookie).
 
 - **Client -> Server messages**:
-  - `{ "type": "chat", "author": "Nick", "color": "#ff66cc", "badge": "CERTIFIED", "body": "Hello :sejbo:", "deviceId": "..." }`
+  - `{ "type": "chat", "author": "Nick", "color": "#ff66cc", "body": "Hello :sejbo:", "deviceId": "..." }`
   - `{ "type": "reaction", "emoji": "🎭" }`
   - `{ "type": "redeem", "reward": "microwave" | "brain" | "siren" | "cap" | "confetti", "author": "Nick" }`
   - `{ "type": "broadcaster_frame", "mode": "webcam" | "screen", "overlayText": "...", "frame": "data:image/jpeg;base64,..." }`
 - **Server -> Client messages**:
-  - `init`, `viewers`, `chat`, `meter`, `reaction`, `alert`, `live_frame`, `live_end`, `poll_update`.
+  - `init`, `viewers`, `chat`, `meter`, `reaction`, `alert`, `live_frame`, `live_end`, `poll_update`, `system`. The chat `badge` is set by the server.
