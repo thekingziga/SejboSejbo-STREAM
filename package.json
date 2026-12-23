@@ -1,11 +1,12 @@
 {
   "name": "sejbosejbo-live",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "SEJBOSEJBO.TV — Self-hosted chaotic live streaming platform (Twitch + YouTube Live + Owncast in pure Neo-Brutalist Sejbosejbo style).",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js"
+    "start": "node --env-file-if-exists=.env server.js",
+    "dev": "node --watch --env-file-if-exists=.env server.js",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "compression": "^1.8.1",
@@ -14,6 +15,6 @@
     "ws": "^8.18.1"
   },
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.9"
   }
 }

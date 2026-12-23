@@ -1,81 +1,37 @@
-# SEJBOSEJBO.TV REST & WebSocket API (`/api/v1`)
+# SEJBOSEJBO.TV API
 
-`sejbosejbo-live` exposes a clean JSON API under `/api/v1` and a real-time WebSocket hub at `/ws` for companion apps (`sejbosejbo-app`), OBS browser docks, and Owncast-compatible widgets.
+JSON over HTTP under `/api/v1`, and a WebSocket at `/ws`. Write endpoints are rate limited per IP address (`429`). Browser requests from other websites are refused (`403`). Endpoints marked 🔒 need a login cookie (`401`).
 
----
+## HTTP
 
-## 📡 Status & Channels
+| Endpoint | Description |
+|---|---|
+| `GET /health` | `{ ok, service, version }` |
+| `GET /api/v1/status` | `{ online, viewerCount, streamTitle, sejbometer, version, channels }` for the busiest channel, plus all channels |
+| `GET /api/v1/channels` | `{ channels }`. `live` is `null` or `{ source: "studio" \| "hls", startedAt, url?, overlay? }` |
+| `GET /api/v1/videos` | The 50 newest videos with `url`, `poster` and `kind` (`vod`, `clip`, `upload`) |
+| `POST /api/v1/channels/:slug/vote` | `{ direction: "up" \| "down" }`, moves the Sejbometer |
+| `POST /api/v1/channels/:slug/follow` 🔒 | `{ follow: true \| false }` |
+| `POST /api/v1/channels/:slug/clip` 🔒 | `{ title? }`, saves the last 30 seconds of a studio stream, returns `{ id, url }` |
+| `POST /api/v1/polls/:id/vote` | `{ option: "a" \| "b" }`, one vote per person (`409` after that) |
+| `POST /api/v1/clips/:id/vote` | `{ value: 1 \| -1 \| 0 }`, one vote per person |
+| `POST /api/v1/cap/worship` | Bows to the Bottle Cap |
+| `POST /api/v1/ingest/auth` | Called by MediaMTX (`authMethod: http`). Allows publishing to `live/<channel>` only with that channel's `key` in the query |
+| `GET /thumb/:slug.jpg` | Current preview picture of a studio stream |
+| `GET /hls/:slug/index.m3u8` | OBS stream of a channel |
 
-### `GET /health`
-Returns service health and current version.
-```json
-{
-  "ok": true,
-  "service": "sejbosejbo-live",
-  "version": "1.1.0"
-}
-```
+## WebSocket `/ws?channel=<slug>`
 
-### `GET /api/v1/status`
-Owncast-compatible status summary of the primary stream and all hosted channels.
-```json
-{
-  "online": true,
-  "viewerCount": 184,
-  "streamTitle": "🔴 24/7 CERTIFIED SEJBOSEJBO ARENA",
-  "sejbometer": 92,
-  "version": "1.1.0",
-  "channels": [...]
-}
-```
+Query options: `watch=1` counts as a viewer, `media=1` receives studio video, `role=broadcaster` 🔒 broadcasts (channel owner or admin).
 
-### `GET /api/v1/channels`
-Returns all live and 24/7 channels with viewer counts, categories, tags, and Sejbometer™ percentages.
+**Client to server**
 
-### `POST /api/v1/channels/:slug/vote`
-Cast a real-time vote on a channel's Live Stream Sejbometer™.
-- **Body**: `{ "direction": "up" | "down" }`
-- **Response**: `{ "ok": true, "sejbometer": 93, "sejboUp": 93, "sejboDown": 8 }`
+- `{ type: "chat", body, author?, color? }` (name and color are used for guests only)
+- `{ type: "reaction", emoji }`
+- `{ type: "redeem", reward }` 🔒 with `microwave`, `cap`, `brain`, `confetti` or `siren`
+- `{ type: "mod_delete", id }`, `{ type: "mod_ban", id, minutes }` 🔒 channel owner or admin
+- Broadcaster: `{ type: "studio_start", overlay?, record? }`, then binary WebM pieces (VP8 and Opus) from `MediaRecorder`; `overlay`, `thumb`, `studio_stop`
 
----
+**Server to client**
 
-## 📊 Live Predictions / Polls
-
-### `POST /api/v1/polls/:id/vote`
-Vote on an active chat prediction.
-- **Body**: `{ "option": "a" | "b" }`
-
----
-
-## ✂️ Clips & VODs
-
-### `POST /api/v1/clips/instant`
-Create an instant clip snapshot from a live stream.
-- **Body**: `{ "channel_slug": "sejbosejbo", "title": "...", "creator": "AnonSejbo", "poster_data": "data:image/jpeg;base64,..." }`
-
-### `POST /api/v1/clips/:id/vote`
-Upvote (`▲ SEJ BO`) or downvote (`▼ NE BO`) a clip, keyed by `X-Device-Id`.
-- **Headers**: `X-Device-Id: <uuid>`
-- **Body**: `{ "value": 1 | -1 | 0 }`
-
----
-
-## 🧢 Bottle Cap Shrine
-
-### `POST /api/v1/cap/worship`
-Increments the persisted global Bottle Cap worship counter on `/sweat`.
-- **Response**: `{ "ok": true, "count": 4210 }`
-
----
-
-## ⚡ WebSocket Protocol (`/ws?channel=<slug>`)
-
-Connect to `ws://<host>/ws?channel=sejbosejbo` (add `&role=broadcaster` when streaming frames from `/studio`).
-
-- **Client -> Server messages**:
-  - `{ "type": "chat", "author": "Nick", "color": "#ff66cc", "badge": "CERTIFIED", "body": "Hello :sejbo:", "deviceId": "..." }`
-  - `{ "type": "reaction", "emoji": "🎭" }`
-  - `{ "type": "redeem", "reward": "microwave" | "brain" | "siren" | "cap" | "confetti", "author": "Nick" }`
-  - `{ "type": "broadcaster_frame", "mode": "webcam" | "screen", "overlayText": "...", "frame": "data:image/jpeg;base64,..." }`
-- **Server -> Client messages**:
-  - `init`, `viewers`, `chat`, `meter`, `reaction`, `alert`, `live_frame`, `poll_update`.
+`init`, `viewers`, `live_start`, `live_end`, `overlay`, `media_start` (binary WebM follows, starting with a new header), `chat`, `chat_delete`, `chat_clear`, `system`, `meter`, `poll`, `reaction`, `alert`, `caps`, `channel_update`, `notify`, `studio_ready`, `studio_error`.

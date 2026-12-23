@@ -11,131 +11,118 @@
 
 ## ✨ Features
 
-- 🔴 **Multi-Channel Live Stage & Ribbon**: Host your flagship Owncast-style broadcast alongside community channels or 24/7 procedural signals (`/live/:slug` & `/browse`).
-- ⚡ **Live Stream Sejbometer™**: Real-time viewer voting (`▲ SEJ BO` vs `▼ SEJ NE BO`). Pushing the meter to **95%+ MAXIMUM SEJBOSEJBO** triggers a synchronized siren, screen shake, and emoji rain across all watching browsers.
-- 💬 **Real-Time WebSocket Chaos Chat (`/ws`)**:
-  - Built-in custom emotes (`:sejbo:`, `:nebo:`, `:cap:`, `:sweat:`, `:brain:`, `:microwave:`, `:cat:`, `:fire:`).
-  - Pinned streamer banners, slow-mode support, and **Live Chat Predictions / Polls**.
-  - **Bottle Cap (`🧢`) Economy & Chaos Alerts**: Viewers earn `+5 🧢` every 15 seconds watching and can spend them to trigger live on-stream visual & audio alerts (*Microwave Ice Alert*, *Brain.exe Crash*, *Maximum Sejbo Siren*, *Bow to the Bottle Cap*, *Sejbo Emoji Rain*).
-- 🎥 **Browser Go-Live Studio (`/studio`) + OBS / Owncast RTMP & HLS**:
-  - **Zero-OBS Browser Studio**: Broadcast directly from your browser using **Webcam + Mic**, **Screen Share**, or the **60fps Procedural Signal Synthesizer** with live lower-third overlays.
-  - **OBS Studio / RTMP / HLS Ready**: Auto-generated per-channel stream keys and built-in `hls.js` `.m3u8` playback. Pairs out-of-the-box with `mediamtx` or `owncast` in [`docker-compose.yml`](docker-compose.yml).
-- ✂️ **Instant Clips & VOD Archive (`/clips`)**:
-  - One-click **✂️ CLIP THAT SEJBO** button on the live player to snapshot the stream, or upload MP4/WebM recordings with device-keyed voting and comment threads.
-- 🎛️ **Multi-Sejbo 2x2 Quad Monitor Wall (`/multistream`)**: Watch 4 simultaneous live channels in a 2×2 grid.
-- 🧢 **The Bottle Cap 24/7 Telemetry Shrine (`/sweat`)**: Dedicated live security feed and persisted worship counter.
-- 🌓 **Zero-Flash Light & Dark Mode + Bilingual (`ENG / SLO`) + Theme Anthem Toggle (`🔊`)**.
-- 📱 **REST & WebSocket API Ready**: Complete `/api/v1` JSON endpoints and `/ws` real-time protocol (see [`docs/api.md`](docs/api.md)).
+- 🎥 **Go live from the browser** with camera, screen share or a test signal, with sound, up to 1080p. Viewers are about one to two seconds behind.
+- 📡 **Go live from OBS** over RTMP. The channel switches to live by itself.
+- 🎞️ **Streams become videos**: studio streams are saved, seekable, and listed on the channel.
+- ✂️ **Real clips**: one click saves the last 30 seconds of a studio stream.
+- 👤 **Accounts, following, search, watch pages, comments and votes**, plus a notice when a followed channel goes live.
+- 💬 **Live chat** with emotes, polls, pinned message, slow mode, delete, mute and ban.
+- 🧢 **Bottle Caps**: signed-in viewers earn them by watching and spend them on stream alerts. The **Sejbometer™** measures the rest.
+- 🎛️ **Multi-view** of up to four channels, light and dark mode, English and Slovenian.
+- 🔐 One Docker stack with automatic HTTPS, no external database.
 
 ---
 
-## 🚀 Quickstart (Self-Hosting with Docker)
+## 🚀 Put it online
 
-The fastest and recommended way to run your own instance is with **Docker Compose**. It launches the streaming web platform, persistent volumes, and an optional RTMP-to-HLS ingest server (`mediamtx`) for OBS Studio.
-
-### 1. Clone the repository
+You need a server with [Docker](https://docs.docker.com/engine/install/) and, for a public site, a domain that points to it.
 
 ```bash
 git clone https://github.com/thekingziga/SejboSejbo-STREAM.git
 cd SejboSejbo-STREAM
-```
-
-### 2. Configure environment
-
-Copy the template configuration:
-
-```bash
 cp .env.example .env
 ```
 
-Open `.env` and customize your settings:
-- `ADMIN_PASSWORD`: Secret password for `/admin`.
-- `SESSION_SECRET`: Long random string for session signing.
-- `SITE_URL`: Canonical public URL of your instance (e.g. `https://tv.yourdomain.com` or `http://localhost:3030`).
+Edit `.env`:
 
-### 3. Launch the stack
+| Setting | What to put there |
+|---|---|
+| `ADMIN_PASSWORD` | A strong password for the owner account `admin` |
+| `SESSION_SECRET` | A long random text, for example from `openssl rand -hex 32` |
+| `SITE_URL` | `https://tv.yourdomain.com` |
+| `DOMAIN` | `tv.yourdomain.com` (enables automatic HTTPS) |
+| `RTMP_PUBLIC_URL` | `rtmp://tv.yourdomain.com:1935/live` |
+
+Open ports **80**, **443** and **1935** (OBS) in your firewall or router, then:
 
 ```bash
-docker compose up -d
+docker compose --profile https up -d
 ```
 
-Open `http://localhost:3030` in your browser!
-- **Streamer Studio**: `http://localhost:3030/studio`
-- **Admin Dashboard**: `http://localhost:3030/admin`
-- **Health Check**:
-  ```bash
-  curl http://localhost:3030/health
-  ```
+Log in as `admin` and open the studio. Without a domain, leave out `--profile https` and use `http://localhost:3030`.
+
+> **HTTPS matters:** browsers only allow the camera and screen sharing on HTTPS addresses or on `localhost`.
+>
+> **Already have a reverse proxy?** Point it at port 3030, with WebSocket support on, and leave out the `https` profile.
+>
+> **Forgot to set a password?** The server never accepts the example value. It prints a random one: `docker compose logs stream`.
+
+### Upload speed
+
+Every viewer receives their own copy of the video. At 720p that is about 2.6 Mbit/s each, so 20 viewers need about 52 Mbit/s of upload. A home connection fits a small audience.
 
 ---
 
-## 🎥 Streaming with OBS Studio or Browser Studio
+## 🎥 Streaming
 
-### Option A: Browser Go-Live Studio (No extra software needed)
-1. Open `http://localhost:3030/studio`.
-2. Choose **📷 Webcam + Mic**, **🖥️ Share Screen**, or **🎛️ Test Signal Synth**.
-3. Set your target channel and lower-third banner text, then click **🔴 GO LIVE NOW**.
+**From the browser:** open `/studio`, pick a source and press the red button. Use Chrome, Edge or Firefox on a computer.
 
-### Option B: OBS Studio via RTMP / HLS
-1. Start the stack with `docker compose up -d` (which starts `sejbosejbo-rtmp` on ports `1935` and `8888`).
-2. Copy your channel's **Stream Key** from `http://localhost:3030/studio`.
-3. In **OBS Studio → Settings → Stream**:
-   - **Server**: `rtmp://localhost:1935/live`
-   - **Stream Key**: `<your_stream_key>`
-4. In `/studio`, set the channel's **External HLS (.m3u8) Playback URL** to:
-   ```text
-   http://localhost:8888/live/<your_stream_key>/index.m3u8
-   ```
+**From OBS:** in **Settings → Stream** choose *Custom* and copy the server and stream key from `/studio` (the key looks like `<channel>?key=<secret>`). In **Output**, set the keyframe interval to 2 s.
+
+| | Browser studio | OBS |
+|---|---|---|
+| Delay | 1 to 2 s | around 5 to 10 s |
+| Viewers on iPhone | still pictures | video |
+| Saved as video, clips | yes | not yet |
+
+### Upgrading from 1.1.0 or older
+
+- Set `ADMIN_PASSWORD`; the user name is `admin`. The old default no longer works.
+- Stream keys used to be public. Press **Regenerate Key** in the studio for every channel and update OBS.
+- Clear the *External HLS* field of channels that stream with OBS; it is no longer needed.
+- Replace your `docker-compose.yml` with the new one.
 
 ---
 
-## 🛠️ Local Development (Without Docker)
+## 🛠️ Development
 
-### Prerequisites
-- **Node.js**: v22.5.0 or newer (uses Node's built-in `node:sqlite` engine—no external database server required!)
+Needs Node.js 22.9 or newer.
 
-### Setup
 ```bash
 npm install
-npm run dev
+npm run dev     # http://localhost:3030, reads .env when present
+npm test        # starts its own server with a temporary database
 ```
 
-The server starts at `http://localhost:3030` and automatically initializes its SQLite WAL database in `./data/sejbolive.sqlite`.
+Data lives in `data/` (SQLite) and `uploads/`. To back up, stop the server and copy both folders.
 
 ---
 
-## ⚙️ Configuration Reference
-
-All settings are configured via environment variables in `.env`:
+## ⚙️ Settings
 
 | Variable | Default | Description |
 |---|---|---|
-| `SITE_URL` | `http://localhost:3030` | Canonical public URL of your streaming instance. |
-| `SITE_NAME` | `SEJBOSEJBO.TV` | Site title shown in browser tabs and headers. |
-| `PORT` | `3030` | Internal port Express & WebSocket listen on. |
-| `HOST_PORT` | `3030` | Host port mapped by Docker Compose. |
-| `ADMIN_PASSWORD` | `change-this-password` | Password for `/admin` moderation actions. |
-| `SESSION_SECRET` | *(random)* | Secret key used to sign session cookies. |
-| `SITE_TIMEZONE` | `Europe/Ljubljana` | Timezone for timestamps and uptime formatting. |
-| `RTMP_PUBLIC_URL` | `rtmp://localhost:1935/live` | Public RTMP ingest server URL displayed in `/studio`. |
-| `DEFAULT_HLS_URL` | *(empty)* | Optional default `.m3u8` stream URL for the flagship channel. |
-| `CLIP_UPLOAD_LIMIT_MB` | `250` | Maximum file size (MB) for uploaded MP4/WebM clips. |
+| `SITE_URL` | *(empty)* | Public address, for share previews and the sitemap. |
+| `SITE_NAME` | `SEJBOSEJBO.TV` | Name in browser tabs. |
+| `SITE_TIMEZONE` | `Europe/Ljubljana` | Time zone for dates. |
+| `HOST_PORT` / `PORT` | `3030` | Port on the host (Docker) / port of the server (without Docker). |
+| `DOMAIN` | *(empty)* | Domain for the `https` profile. |
+| `ADMIN_PASSWORD` | *(random, printed in the log)* | Password of the account `admin`. |
+| `SESSION_SECRET` | *(random)* | Signs logins. If unset, a restart logs everyone out. |
+| `ALLOW_SIGNUPS` | `true` | Visitors can create accounts. |
+| `ALLOW_USER_CONTENT` | `false` | Every account can create channels, go live and upload. When off, only admins can. |
+| `RECORD_STREAMS` | `true` | Save studio streams as videos. Needs at least 2 GB of free disk. |
+| `MAX_RECORDING_MB` | `8192` | Recording stops at this size; the stream goes on. |
+| `VOD_KEEP_DAYS` | `0` | Delete recorded streams after this many days, 0 keeps them. |
+| `CLIP_UPLOAD_LIMIT_MB` | `250` | Largest upload. |
+| `RTMP_PUBLIC_URL` | `rtmp://<host>:1935/live` | OBS server address shown in the studio. |
+| `RELAY_API_URL`, `RELAY_HLS_URL` | *(set by Docker Compose)* | Internal addresses of MediaMTX. |
+| `DEFAULT_HLS_URL` | *(empty)* | External stream for the main channel of a new database. |
+| `DEMO_CONTENT` | `false` | Fill a new database with example chat, polls and clips. |
+| `TRUST_PROXY` | private networks | Reverse proxies whose `X-Forwarded-For` is trusted. |
+| `DATA_DIR`, `UPLOAD_DIR` | `data`, `uploads` | Where data is stored. |
 
----
-
-## 📚 REST & WebSocket API
-
-Full documentation lives in [`docs/api.md`](docs/api.md).
-
-- `GET /health` — Service health & version check.
-- `GET /api/v1/status` — Owncast-compatible live status & channel summary.
-- `GET /api/v1/channels` — List all channels, viewer counts, and Sejbometer™ levels.
-- `POST /api/v1/channels/:slug/vote` — Vote `▲ SEJ BO` or `▼ SEJ NE BO` on a live stream.
-- `POST /api/v1/polls/:id/vote` — Vote on an active chat prediction.
-- `POST /api/v1/clips/instant` — Capture an instant clip from the live player.
-- `POST /api/v1/clips/:id/vote` — Upvote or downvote a clip (`X-Device-Id`).
-- `POST /api/v1/cap/worship` — Bow to the Bottle Cap on `/sweat`.
-- `WS /ws?channel=<slug>` — Real-time chat, viewer count, Sejbometer™, alerts, and browser studio frame relay.
+The API is described in [`docs/api.md`](docs/api.md).
 
 ---
 

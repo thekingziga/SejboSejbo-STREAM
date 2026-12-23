@@ -2,904 +2,915 @@ const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
+const { Readable } = require("stream");
+const { pipeline } = require("stream/promises");
 const express = require("express");
 const compression = require("compression");
 const multer = require("multer");
 
-const { getLang, getCopy, withLang } = require("./lib/i18n");
+const { getCopy, withLang } = require("./lib/i18n");
 const { db, rootDir, uploadDir, getMetaInt, incrementMeta } = require("./lib/store");
-const { attachLiveHub, broadcastToChannel, getLiveViewerCount, computeSejbometer } = require("./lib/liveHub");
+const {
+  allow, canManage, clearSessionCookie, clientIp, getUser, guestKey, hashPassword, isSameOrigin, login, rateLimit,
+  safeEqual, setSessionCookie
+} = require("./lib/security");
+const {
+  deleteOldRecordings, deleteVideo, finishing, getLive, recoverRecordings, studioStreams
+} = require("./lib/broadcast");
+const {
+  activePoll, addCaps, attachLiveHub, broadcastMeter, broadcastToChannel, dropChannel, kickUser
+} = require("./lib/liveHub");
+const {
+  SITE_URL, THEME_SCRIPT_HASH, VERSION, channelCard, chatColumn, escapeHtml, followButton, formatDate, formatDuration,
+  getAllChannels, layout, livePlayer, notFound, parseTags, sortChannels, synth, translator, videoCard, withLiveInfo
+} = require("./lib/views");
 
-const VERSION = require("./package.json").version;
 const PORT = Number(process.env.PORT || 3030);
-const SITE_URL = process.env.SITE_URL || `http://localhost:${PORT}`;
-const SITE_NAME = process.env.SITE_NAME || "";
 const RTMP_PUBLIC_URL = process.env.RTMP_PUBLIC_URL || "";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "sejbosejbo";
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+const RELAY_HLS_URL = (process.env.RELAY_HLS_URL || "").replace(/\/$/, "");
+const CLIP_UPLOAD_LIMIT_MB = Number(process.env.CLIP_UPLOAD_LIMIT_MB) || 250;
+const ALLOW_SIGNUPS = process.env.ALLOW_SIGNUPS !== "false";
+// When off, only admins can create channels and upload videos
+const ALLOW_USER_CONTENT = process.env.ALLOW_USER_CONTENT === "true";
+const MAX_CHANNELS_PER_USER = 3;
+const SYNTH_PRESETS = {
+  sejbo_tv: "Bouncing Sejbosejbo TV", sweat_rift: "Bottle Cap & Rift Radar",
+  microwave_lab: "Dr. Mikrovalovka Lab", klet_radio: "Klet Bass Spectrum Visualizer"
+};
 
 const app = express();
 const server = http.createServer(app);
-attachLiveHub(server);
 
 app.disable("x-powered-by");
-app.use(compression());
-app.use(express.urlencoded({ extended: true, limit: "5mb" }));
-app.use(express.json({ limit: "5mb" }));
-app.use("/public", express.static(path.join(rootDir, "public"), { maxAge: "1h" }));
-app.use("/uploads", express.static(uploadDir, { maxAge: "7d" }));
+// Read the visitor address from X-Forwarded-For only when the proxy is on a private network
+app.set("trust proxy", process.env.TRUST_PROXY || "loopback, linklocal, uniquelocal");
+const wss = attachLiveHub(server, (req) => clientIp(req, app.get("trust proxy fn")));
 
-const upload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, uploadDir),
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || "").toLowerCase() || ".mp4";
-      cb(null, `clip_${Date.now()}_${crypto.randomBytes(4).toString("hex")}${ext}`);
-    }
-  }),
-  limits: { fileSize: 250 * 1024 * 1024 }
+const CSP = [
+  "default-src 'self'",
+  `script-src 'self' https://cdn.jsdelivr.net/npm/hls.js@1.5.17/ ${THEME_SCRIPT_HASH}`,
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob: https: http:",
+  "connect-src 'self' ws: wss: https: http:",
+  "worker-src 'self' blob:",
+  "object-src 'none'", "base-uri 'self'", "form-action 'self'", "frame-ancestors 'self'"
+].join("; ");
+
+app.use((req, res, next) => {
+  res.set("Content-Security-Policy", CSP);
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && !isSameOrigin(req)) {
+    return res.status(403).json({ error: "Cross-site request blocked" });
+  }
+  if (req.query.lang === "en" || req.query.lang === "sl") {
+    res.cookie("sejbolive_lang", req.query.lang, { maxAge: 365 * 86400000, sameSite: "lax" });
+  }
+  next();
+});
+app.use(compression());
+app.use(express.urlencoded({ extended: false, limit: "100kb" }));
+app.use(express.json({ limit: "1mb" }));
+app.use("/public", express.static(path.join(rootDir, "public"), { maxAge: "1h" }));
+app.use("/uploads", express.static(uploadDir, {
+  maxAge: "7d",
+  // Visitor files must never run as a page on this site
+  setHeaders: (res) => res.set("Content-Security-Policy", "default-src 'none'; media-src 'self'; sandbox")
+}));
+
+// Pages differ per visitor
+app.use((_req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
 });
 
-// Cache-busting asset hash (same pattern as sejbosejbo.fyi)
-const assetVersions = new Map();
-function assetUrl(file) {
-  if (!assetVersions.has(file)) {
-    let token = VERSION;
-    try {
-      token = crypto
-        .createHash("sha1")
-        .update(fs.readFileSync(path.join(rootDir, "public", file)))
-        .digest("hex")
-        .slice(0, 10);
-    } catch {}
-    assetVersions.set(file, token);
-  }
-  return `/public/${file}?v=${assetVersions.get(file)}`;
+function requireLogin(req, res, next) {
+  if (getUser(req)) return next();
+  if (req.method !== "GET") return res.status(401).json({ error: "Login required" });
+  res.redirect(withLang(req, `/login?next=${encodeURIComponent(req.originalUrl)}`));
 }
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+function requireAdmin(req, res, next) {
+  requireLogin(req, res, () => {
+    if (getUser(req).role === "admin") return next();
+    res.status(403);
+    message(req, res, "403", translator(req)("Admins only.", "Samo za administratorje."));
+  });
+}
+app.use(["/studio", "/account", "/following", "/browse/create", "/videos/upload"], requireLogin);
+app.use("/admin", requireAdmin);
+
+// Express 4 does not catch rejected promises
+const wrap = (handler) => (req, res, next) => handler(req, res, next).catch(next);
+
+const findChannel = (slug) => db.prepare("SELECT * FROM channels WHERE slug = ?").get(String(slug || ""));
+const findVideo = (id) => db.prepare("SELECT * FROM clips WHERE id = ? AND status = 'ready'").get(Number(id) || 0);
+const canCreate = (user) => Boolean(user && (user.role === "admin" || ALLOW_USER_CONTENT));
+const newStreamKey = () => `sejbo_live_${crypto.randomBytes(12).toString("hex")}`;
+const text = (value, max) => String(value || "").trim().slice(0, max);
+
+function canEditVideo(user, clip) {
+  return Boolean(user && (user.role === "admin" || clip.user_id === user.id || canManage(user, findChannel(clip.channel_slug))));
 }
 
-function formatUptime(startedIso) {
-  const diffMs = Math.max(0, Date.now() - new Date(startedIso).getTime());
-  const totalMin = Math.floor(diffMs / 60000);
-  const h = Math.floor(totalMin / 60);
-  const m = totalMin % 60;
-  return `${h}h ${String(m).padStart(2, "0")}m`;
-}
-
-function formatDate(iso) {
-  try {
-    return new Intl.DateTimeFormat("en-GB", {
-      day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit"
-    }).format(new Date(iso));
-  } catch {
-    return String(iso || "");
-  }
-}
-
-function getAllChannels() {
-  const rows = db.prepare("SELECT * FROM channels ORDER BY is_live DESC, viewers_base DESC").all();
-  return rows.map((ch) => ({
-    ...ch,
-    viewers: getLiveViewerCount(ch.slug),
-    sejbometer: computeSejbometer(ch),
-    tagsList: (() => { try { return JSON.parse(ch.tags || "[]"); } catch { return []; } })()
+function message(req, res, title, body) {
+  res.send(layout({
+    title, req,
+    body: `<div class="brutal-box narrow"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p>
+      <a class="button btn-hot" href="/">${translator(req)("Back to the stream", "Nazaj na stream")}</a></div>`
   }));
 }
 
-function getStats(req) {
-  const t = getCopy(req);
-  const visits = incrementMeta("visits", 1, 14820);
-  const channelsCount = db.prepare("SELECT COUNT(*) as c FROM channels").get().c;
-  const clipsCount = db.prepare("SELECT COUNT(*) as c FROM clips").get().c;
-  const capWorships = getMetaInt("cap_worships", 4209);
-  const quote = t.quotes[Math.floor(Math.random() * t.quotes.length)];
-  return { visits, channelsCount, clipsCount, capWorships, quote };
+function sectionHead(title, sub = "", action = "") {
+  return `<div class="section-head"><div><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ""}</div>${action}</div>`;
 }
 
-function layout({ title, body, req, activeNav = "live", activeChannelSlug = "sejbosejbo" }) {
-  const lang = getLang(req);
-  const t = getCopy(req);
-  const stats = getStats(req);
-  const channels = getAllChannels();
-  const currentPath = req.originalUrl.split("?")[0];
+const grid = (cards, empty) => (cards.length ? `<div class="grid-cards">${cards.join("")}</div>` : `<p class="empty-note">${empty}</p>`);
 
-  const ribbonHtml = channels.map((ch) => `
-    <a class="channel-pill ${ch.slug === activeChannelSlug && activeNav === "live" ? "active" : ""}" href="${withLang(req, `/live/${encodeURIComponent(ch.slug)}`)}">
-      <span class="channel-dot ${ch.is_live ? "" : "offline"}"></span>
-      <span>${escapeHtml(ch.name)}</span>
-      <span class="channel-pill-viewers" data-viewer-count="${escapeHtml(ch.slug)}">${ch.viewers}</span>
-    </a>
-  `).join("");
-
-  return `<!doctype html>
-<html lang="${t.htmlLang}">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(title)} | ${t.siteName}</title>
-  <link rel="icon" type="image/png" href="/public/favicon.png">
-  <link rel="apple-touch-icon" href="/public/apple-touch-icon.png">
-  <meta name="theme-color" content="#ff66cc">
-  <meta name="description" content="${escapeHtml(t.tagline)}">
-  <script>
-    try {
-      if (localStorage.getItem("sejbosejbo_theme") === "dark") {
-        document.documentElement.setAttribute("data-theme", "dark");
-      }
-    } catch (e) {}
-  </script>
-  <link rel="stylesheet" href="${assetUrl("styles.css")}">
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" defer></script>
-</head>
-<body>
-  <header class="topbar">
-    <a href="${withLang(req, "/")}" class="brand">
-      <img class="brand-mark" src="/public/logo.png" alt="">
-      <span>SEJBOSEJBO</span>
-      <span class="brand-tv-pill">LIVE TV</span>
-    </a>
-    <nav class="main-nav">
-      <a class="${activeNav === "live" ? "active" : ""}" href="${withLang(req, "/")}">🔴 ${t.navLive}</a>
-      <a class="${activeNav === "browse" ? "active" : ""}" href="${withLang(req, "/browse")}">📺 ${t.navBrowse}</a>
-      <a class="${activeNav === "clips" ? "active" : ""}" href="${withLang(req, "/clips")}">✂️ ${t.navClips}</a>
-      <a class="${activeNav === "multistream" ? "active" : ""}" href="${withLang(req, "/multistream")}">🎛️ ${t.navMultistream}</a>
-      <a class="${activeNav === "sweat" ? "active" : ""}" href="${withLang(req, "/sweat")}">🧢 ${t.navSweat}</a>
-      <a class="nav-studio ${activeNav === "studio" ? "active" : ""}" href="${withLang(req, "/studio")}">🎥 ${t.navStudio}</a>
-      <a class="${activeNav === "admin" ? "active" : ""}" href="${withLang(req, "/admin")}">🛡️ ${t.navAdmin}</a>
-    </nav>
-    <div class="topbar-right">
-      <div class="cap-wallet" title="${t.capsBalance} (earned watching streams)">
-        🧢 <span data-caps-balance>150</span>
-      </div>
-      <button type="button" class="music-toggle" data-music-toggle hidden aria-pressed="false" title="${t.musicToggle}">
-        <span data-music-icon>🔈</span>
-      </button>
-      <button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false" title="${t.themeToggle}">
-        <span data-theme-icon>🌙</span>
-      </button>
-      <div class="language-switch" aria-label="Language switch">
-        <a class="${lang === "en" ? "active" : ""}" href="${currentPath}?lang=en">ENG</a>
-        <span>/</span>
-        <a class="${lang === "sl" ? "active" : ""}" href="${currentPath}?lang=sl">SLO</a>
-      </div>
-    </div>
-  </header>
-
-  <div class="channel-ribbon" aria-label="Live Channels">
-    ${ribbonHtml}
-  </div>
-
-  <audio data-music-audio loop preload="none">
-    <source src="/public/theme.m4a" type="audio/mp4">
-    <source src="/public/theme.mp3" type="audio/mpeg">
-  </audio>
-
-  <main>
-    ${body}
-    <section class="alive">
-      <div><b>${t.visitors}:</b> ${stats.visits.toLocaleString("en-US")}</div>
-      <div><b>${t.totalStreams}:</b> ${stats.channelsCount}</div>
-      <div><b>${t.clipsArchived}:</b> ${stats.clipsCount}</div>
-      <div><b>${t.capWorships}:</b> ${stats.capWorships.toLocaleString("en-US")}</div>
-      <div><b>${t.randomQuote}:</b> ${escapeHtml(stats.quote)}</div>
-    </section>
-  </main>
-
-  <footer>
-    ${t.official}
-    <p class="footer-links">
-      <a href="${withLang(req, "/studio")}">OBS / Owncast RTMP Setup</a> &middot;
-      <a href="${withLang(req, "/api/v1/status")}">JSON API (/api/v1/status)</a> &middot;
-      <a href="${withLang(req, "/sweat")}">The Bottle Cap Shrine</a>
-    </p>
-    <p class="footer-version">sejbosejbo-live v${VERSION}</p>
-  </footer>
-
-  <script src="${assetUrl("main.js")}"></script>
-</body>
-</html>`;
+// --- LOGIN, SIGN-UP, ACCOUNT ------------------------------------------------
+function safeNext(value) {
+  const next = String(value || "");
+  return /^\/(?![/\\])[^\s\\]*$/.test(next) && !/^\/(login|logout|register)/.test(next) ? next : "/";
 }
 
-function renderClipCard(clip, req) {
-  const mediaHtml = clip.filename
-    ? `<video class="player-video" src="/uploads/${escapeHtml(clip.filename)}" preload="metadata" muted playsinline></video>`
-    : clip.poster_data
-      ? `<img class="player-live-img" src="${escapeHtml(clip.poster_data)}" alt="${escapeHtml(clip.title)}">`
-      : `<canvas class="player-canvas" data-synth-canvas data-synth-preset="${escapeHtml(clip.synth_preset || "sejbo_tv")}" data-stream-title="${escapeHtml(clip.title)}"></canvas>`;
-
-  return `
-    <div class="card">
-      <a href="${withLang(req, `/clip/${clip.id}`)}" style="text-decoration:none;color:inherit;">
-        <div class="card-media">
-          ${mediaHtml}
-          <div class="card-overlay-top">
-            <span class="tag-badge">${escapeHtml(clip.channel_name)}</span>
-            <span class="tag-badge category">${clip.duration_sec}s</span>
-          </div>
-        </div>
-        <strong>${escapeHtml(clip.title)}</strong>
-      </a>
-      <span style="font-size:13px;opacity:0.8;margin-top:4px;">Clipped by <b>${escapeHtml(clip.creator)}</b> &middot; ${clip.views} views</span>
-      <div class="vote-row" data-clip-vote-widget data-clip-id="${clip.id}">
-        <button type="button" class="vote-btn vote-up" data-vote="1">▲ SEJ BO <span data-vote-up>${clip.upvotes}</span></button>
-        <button type="button" class="vote-btn vote-down" data-vote="-1">▼ NE BO <span data-vote-down>${clip.downvotes}</span></button>
-        <a class="button btn-hot" style="padding:3px 8px;font-size:12px;margin-left:auto;" href="${withLang(req, `/clip/${clip.id}`)}">▶ WATCH</a>
-      </div>
-    </div>
-  `;
+function renderAuth(req, res, { mode, next, error = "", username = "" }) {
+  const L = translator(req);
+  const t = getCopy(req);
+  const isLogin = mode === "login";
+  const other = isLogin ? "register" : "login";
+  const title = isLogin ? L("LOG IN", "PRIJAVA") : L("CREATE ACCOUNT", "USTVARI RAČUN");
+  res.send(layout({
+    title, req,
+    body: `
+    <div class="brutal-box narrow">
+      <h1>${title}</h1>
+      ${isLogin ? "" : `<p>${L("Follow channels, collect Bottle Caps and keep your name in chat.", "Spremljaj kanale, zbiraj zamaške in obdrži svoje ime v klepetu.")}</p>`}
+      ${error ? `<p role="alert" class="form-error">${escapeHtml(error)}</p>` : ""}
+      <form method="POST" action="${withLang(req, `/${mode}`)}" class="form-grid">
+        <input type="hidden" name="next" value="${escapeHtml(next)}">
+        <label><b>${L("Username", "Uporabniško ime")}</b><input type="text" name="username" required minlength="3" maxlength="20" pattern="[A-Za-z0-9_]+" autocomplete="username" value="${escapeHtml(username)}"></label>
+        <label><b>${t.loginPassword}</b><input type="password" name="password" required ${isLogin ? "" : `minlength="8"`} maxlength="200" autocomplete="${isLogin ? "current" : "new"}-password"></label>
+        <button type="submit" class="btn-pink">${title}</button>
+      </form>
+      ${ALLOW_SIGNUPS || !isLogin ? `<p><a href="${withLang(req, `/${other}?next=${encodeURIComponent(next)}`)}">${isLogin ? L("No account yet? Create one", "Še nimaš računa? Ustvari ga") : L("Already have an account? Log in", "Že imaš račun? Prijavi se")}</a></p>` : ""}
+    </div>`
+  }));
 }
 
-// --- LIVE STREAM VIEW (HOME & /live/:slug) ----------------------------------
-function renderStreamPage(req, res, slug) {
+app.get("/login", (req, res) => {
+  const next = safeNext(req.query.next);
+  if (getUser(req)) return res.redirect(next);
+  renderAuth(req, res, { mode: "login", next });
+});
+
+app.post("/login", wrap(async (req, res) => {
   const t = getCopy(req);
-  const channel = db.prepare("SELECT * FROM channels WHERE slug = ?").get(slug)
-    || db.prepare("SELECT * FROM channels ORDER BY is_live DESC LIMIT 1").get();
+  const next = safeNext(req.body.next);
+  const username = text(req.body.username, 20);
+  const fail = (status, error) => renderAuth(req, res.status(status), { mode: "login", next, error, username });
+  if (!allow(`login:${req.ip}`, 10, 15 * 60000)) return fail(429, t.loginTooMany);
+  const user = await login(username, req.body.password || "");
+  if (!user) return fail(401, t.loginWrong);
+  if (user.banned) return fail(403, translator(req)("This account is blocked.", "Ta račun je blokiran."));
+  setSessionCookie(req, res, user);
+  res.redirect(303, next);
+}));
 
-  if (!channel) return res.status(404).send("Channel not found");
+app.get("/register", (req, res) => {
+  if (!ALLOW_SIGNUPS) return notFound(req, res);
+  if (getUser(req)) return res.redirect("/");
+  renderAuth(req, res, { mode: "register", next: safeNext(req.query.next) });
+});
 
-  const viewers = getLiveViewerCount(channel.slug);
-  const meterPct = computeSejbometer(channel);
-  const tags = (() => { try { return JSON.parse(channel.tags || "[]"); } catch { return []; } })();
-  const messages = db.prepare("SELECT * FROM chat_messages WHERE channel_slug = ? ORDER BY id DESC LIMIT 60").all(channel.slug).reverse();
-  const activePoll = db.prepare("SELECT * FROM polls WHERE channel_slug = ? AND status = 'open' ORDER BY id DESC LIMIT 1").get(channel.slug);
-  const otherChannels = getAllChannels().filter((c) => c.slug !== channel.slug);
-  const recentClips = db.prepare("SELECT * FROM clips ORDER BY upvotes DESC, id DESC LIMIT 4").all();
+const COLORS = ["#ff66cc", "#5fe3f0", "#ffe03d", "#c4f24a", "#ff7a2f"];
+app.post("/register", wrap(async (req, res) => {
+  if (!ALLOW_SIGNUPS) return notFound(req, res);
+  const L = translator(req);
+  const next = safeNext(req.body.next);
+  const username = text(req.body.username, 21);
+  const password = String(req.body.password || "");
+  const fail = (status, error) => renderAuth(req, res.status(status), { mode: "register", next, error, username });
+  if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) return fail(400, L("Use 3 to 20 letters, numbers or _.", "Uporabi od 3 do 20 črk, številk ali _."));
+  if (password.length < 8 || password.length > 200) return fail(400, L("The password needs at least 8 characters.", "Geslo naj ima vsaj 8 znakov."));
+  if (!allow(`register:${req.ip}`, 5, 3600000)) return fail(429, L("Too many new accounts. Try again later.", "Preveč novih računov. Poskusi kasneje."));
+  const hash = await hashPassword(password);
+  const created = db.prepare("INSERT OR IGNORE INTO users (username, pass_hash, color, created_at) VALUES (?, ?, ?, ?)")
+    .run(username, hash, COLORS[crypto.randomInt(COLORS.length)], new Date().toISOString());
+  if (!created.changes) return fail(409, L("That name is taken.", "To ime je že zasedeno."));
+  setSessionCookie(req, res, db.prepare("SELECT * FROM users WHERE id = ?").get(created.lastInsertRowid));
+  res.redirect(303, next);
+}));
 
-  const chatRowsHtml = messages.map((m) => `
-    <div class="chat-msg ${m.is_alert ? "alert-msg" : ""}">
-      ${m.badge ? `<span class="chat-badge ${escapeHtml(m.badge)}">${escapeHtml(m.badge)}</span>` : ""}
-      <span class="chat-author" style="color:${escapeHtml(m.color)}">${escapeHtml(m.author)}:</span>
-      <span data-raw-body="${escapeHtml(m.body)}">${escapeHtml(m.body)}</span>
-    </div>
-  `).join("");
+app.post("/logout", (req, res) => {
+  clearSessionCookie(req, res);
+  res.redirect(303, "/");
+});
 
-  const pollHtml = activePoll ? `
-    <div class="chat-poll-box">
-      <div class="chat-poll-title">
-        <span>📊 ${t.pollHeading}: ${escapeHtml(activePoll.question)}</span>
-      </div>
-      <div class="poll-options-grid">
-        <button type="button" class="poll-opt-btn btn-lime" data-poll-vote="a" data-poll-id="${activePoll.id}">
-          <span>${escapeHtml(activePoll.option_a)}</span>
-          <strong><span data-poll-votes-a>${activePoll.votes_a}</span> votes</strong>
-        </button>
-        <button type="button" class="poll-opt-btn btn-pink" data-poll-vote="b" data-poll-id="${activePoll.id}">
-          <span>${escapeHtml(activePoll.option_b)}</span>
-          <strong><span data-poll-votes-b>${activePoll.votes_b}</span> votes</strong>
-        </button>
-      </div>
-    </div>
-  ` : "";
+function renderAccount(req, res, error = "") {
+  const L = translator(req);
+  const user = getUser(req);
+  const channels = db.prepare("SELECT * FROM channels WHERE owner_id = ?").all(user.id);
+  const videos = db.prepare("SELECT * FROM clips WHERE user_id = ? AND status = 'ready' ORDER BY id DESC LIMIT 24").all(user.id);
+  res.send(layout({
+    title: L("My account", "Moj račun"), req,
+    body: `
+    ${sectionHead(`👤 ${escapeHtml(user.username)}`, `🧢 ${user.caps} ${L("Bottle Caps", "zamaškov")}`,
+      `<form method="POST" action="/logout"><button type="submit" class="btn-hot">🚪 ${getCopy(req).logout}</button></form>`)}
+    ${error ? `<p role="alert" class="form-error">${escapeHtml(error)}</p>` : ""}
+    ${channels.length ? sectionHead(L("My channels", "Moji kanali")) + grid(channels.map((c) => channelCard(req, withLiveInfo(c))), "") : ""}
+    ${sectionHead(L("My videos and clips", "Moji videi in izseki"))}
+    ${grid(videos.map((v) => videoCard(req, v)), L("Nothing here yet. Press ✂️ during a live stream to save the last 30 seconds.", "Tu še ni ničesar. Med streamom pritisni ✂️ in shrani zadnjih 30 sekund."))}
+    ${user.id === 0
+      ? `<p class="empty-note">${L("This is the owner account. Its password is ADMIN_PASSWORD in the server settings.", "To je račun lastnika. Geslo je ADMIN_PASSWORD v nastavitvah strežnika.")}</p>`
+      : `<div class="two-col">
+      <div class="brutal-box"><h3>${L("Change password", "Spremeni geslo")}</h3>
+        <form method="POST" action="/account/password" class="form-grid">
+          <label><b>${L("Current password", "Trenutno geslo")}</b><input type="password" name="current" required autocomplete="current-password"></label>
+          <label><b>${L("New password", "Novo geslo")}</b><input type="password" name="password" required minlength="8" maxlength="200" autocomplete="new-password"></label>
+          <button type="submit" class="btn-lime">${L("Save", "Shrani")}</button>
+        </form></div>
+      <div class="brutal-box"><h3>${L("Delete account", "Izbriši račun")}</h3>
+        <p>${L("Also deletes your channels, videos, comments and chat messages. This cannot be undone.", "Izbriše tudi tvoje kanale, videe, komentarje in sporočila. Tega ni mogoče razveljaviti.")}</p>
+        <form method="POST" action="/account/delete" class="form-grid" data-confirm="${L("Delete your account for good?", "Dokončno izbrišem račun?")}">
+          <label><b>${L("Current password", "Trenutno geslo")}</b><input type="password" name="current" required autocomplete="current-password"></label>
+          <button type="submit" class="btn-danger">${L("Delete account", "Izbriši račun")}</button>
+        </form></div>
+    </div>`}`
+  }));
+}
 
-  const body = `
-    <div class="stream-workspace" data-stream-workspace data-channel-slug="${escapeHtml(channel.slug)}" data-hls-url="${escapeHtml(channel.hls_url)}">
-      <!-- LEFT COLUMN: VIDEO STAGE + STREAM HEADER + SEJBOMETER -->
+app.get("/account", (req, res) => renderAccount(req, res));
+
+async function confirmPassword(req) {
+  const user = getUser(req);
+  return user.id !== 0 && allow(`login:${req.ip}`, 10, 15 * 60000) && Boolean(await login(user.username, req.body.current || ""));
+}
+
+app.post("/account/password", wrap(async (req, res) => {
+  const L = translator(req);
+  const user = getUser(req);
+  const password = String(req.body.password || "");
+  if (!(await confirmPassword(req))) return renderAccount(req, res.status(401), getCopy(req).loginWrong);
+  if (password.length < 8 || password.length > 200) return renderAccount(req, res.status(400), L("The password needs at least 8 characters.", "Geslo naj ima vsaj 8 znakov."));
+  user.pass_hash = await hashPassword(password);
+  db.prepare("UPDATE users SET pass_hash = ? WHERE id = ?").run(user.pass_hash, user.id);
+  setSessionCookie(req, res, user);
+  res.redirect(303, "/account");
+}));
+
+function deleteChannel(slug) {
+  for (const { id } of db.prepare("SELECT id FROM clips WHERE channel_slug = ?").all(slug)) deleteVideo(id);
+  db.prepare("DELETE FROM poll_votes WHERE poll_id IN (SELECT id FROM polls WHERE channel_slug = ?)").run(slug);
+  for (const table of ["polls", "chat_messages", "chat_bans", "follows"]) db.prepare(`DELETE FROM ${table} WHERE channel_slug = ?`).run(slug);
+  db.prepare("DELETE FROM channels WHERE slug = ?").run(slug);
+  dropChannel(slug);
+}
+
+// Returns false while one of the user's channels is on air
+function deleteUser(id) {
+  const channels = db.prepare("SELECT * FROM channels WHERE owner_id = ?").all(id);
+  if (channels.some(getLive)) return false;
+  kickUser(id);
+  for (const { slug } of channels) deleteChannel(slug);
+  for (const row of db.prepare("SELECT id FROM clips WHERE user_id = ?").all(id)) deleteVideo(row.id);
+  db.prepare("DELETE FROM clip_comments WHERE user_id = ?").run(id);
+  db.prepare("DELETE FROM chat_messages WHERE sender = ?").run(`u${id}`);
+  db.prepare("DELETE FROM follows WHERE user_id = ?").run(id);
+  db.prepare("DELETE FROM users WHERE id = ?").run(id);
+  return true;
+}
+
+app.post("/account/delete", wrap(async (req, res) => {
+  if (!(await confirmPassword(req))) return renderAccount(req, res.status(401), getCopy(req).loginWrong);
+  if (!deleteUser(getUser(req).id)) return renderAccount(req, res.status(409), translator(req)("Stop your live stream first.", "Najprej ustavi svoj stream."));
+  clearSessionCookie(req, res);
+  res.redirect(303, "/");
+}));
+
+// --- LIVE PAGES -------------------------------------------------------------
+function renderStreamPage(req, res, channel) {
+  const t = getCopy(req);
+  const L = translator(req);
+  const ch = withLiveInfo(channel);
+  const live = getAllChannels().filter((c) => c.slug !== ch.slug);
+  const videos = db.prepare("SELECT * FROM clips WHERE channel_slug = ? AND status = 'ready' ORDER BY id DESC LIMIT 8").all(ch.slug);
+  const latest = db.prepare("SELECT * FROM clips WHERE channel_slug <> ? AND status = 'ready' ORDER BY id DESC LIMIT 8").all(ch.slug);
+  const reactions = ["🎭", "🧢", "⚡", "🔥", "💦", "🧠"];
+
+  res.send(layout({
+    title: ch.is_live ? `🔴 ${ch.name}` : ch.name,
+    req, activeNav: "live", activeChannelSlug: ch.slug,
+    meta: {
+      description: `${ch.title} — ${ch.bio}`.slice(0, 200), type: "video.other",
+      image: SITE_URL && ch.live?.source === "studio" ? `${SITE_URL}/thumb/${ch.slug}.jpg` : ""
+    },
+    body: `
+    <div class="stream-workspace">
       <div class="stream-stage-col">
-        <div class="player-frame" data-player-frame>
-          <canvas class="player-canvas" data-main-stream-canvas data-synth-canvas data-synth-preset="${escapeHtml(channel.synth_preset)}" data-stream-title="${escapeHtml(channel.title)}"></canvas>
-          <img class="player-live-img" data-live-broadcaster-img hidden alt="Live Broadcast">
-          <video class="player-video" data-hls-video controls playsinline hidden></video>
-          <div class="player-crt-scanlines"></div>
-
-          <div class="player-top-hud">
-            <div class="hud-badges">
-              <span class="hud-live-badge"><span class="channel-dot"></span> ${channel.is_live ? t.liveBadge : t.rerunsBadge}</span>
-              <span class="hud-viewer-badge">👁️ <span data-main-viewers>${viewers}</span> ${t.viewers}</span>
-              <span class="hud-uptime-badge">⏱️ ${formatUptime(channel.started_at)}</span>
-            </div>
-            <div class="hud-badges">
-              <span class="tag-badge" style="background:#000;color:var(--lime);border-color:var(--lime);">OWNCAST / SEJBO-RTC</span>
-            </div>
-          </div>
-
-          <div class="stream-alert-overlay" data-alert-overlay hidden></div>
-          <div class="emoji-rain-layer" data-emoji-layer></div>
-
-          <div class="player-controls">
-            <div class="player-controls-left">
-              <button type="button" class="ctrl-btn btn-hot" data-sfx-mute-btn>🔊 SFX ON</button>
-              <select class="quality-select" aria-label="Stream Quality">
-                <option value="1080p">1080p60 SEJBO (SOURCE)</option>
-                <option value="720p">720p60 NORMAL</option>
-                <option value="144p">144p KROMPIR (POTATO)</option>
-                <option value="audio">AUDIO ONLY (KLET)</option>
-              </select>
-            </div>
-            <div class="player-controls-right">
-              <button type="button" class="ctrl-btn btn-pink" data-clip-stream-btn>${t.clipButton}</button>
-              <button type="button" class="ctrl-btn btn-lime" data-theater-btn>${t.theaterButton}</button>
-              <button type="button" class="ctrl-btn" data-fullscreen-btn>⛶ FULL (F)</button>
-            </div>
-          </div>
+        ${livePlayer(req, ch)}
+        <div class="player-bar">
+          <button type="button" class="btn-hot btn-small" data-sfx-mute-btn data-on="🔊 SFX" data-off="🔇 SFX">🔊 SFX</button>
+          <button type="button" class="btn-hot btn-small" data-go-live hidden>⏩ ${L("BACK TO LIVE", "NAZAJ V ŽIVO")}</button>
+          <span class="bar-space"></span>
+          <button type="button" class="btn-pink btn-small" data-clip-stream-btn data-title="${L("Name this clip:", "Poimenuj izsek:")}" ${ch.is_live ? "" : "disabled"}>${t.clipButton}</button>
+          <button type="button" class="btn-small" data-share data-done="${L("✓ LINK COPIED", "✓ KOPIRANO")}">🔗 ${L("SHARE", "DELI")}</button>
+          <button type="button" class="btn-lime btn-small" data-theater-btn>${t.theaterButton}</button>
+          <button type="button" class="btn-small" data-fullscreen-btn>⛶ (F)</button>
         </div>
 
-        <!-- STREAMER IDENTITY & METADATA -->
         <div class="stream-info-card">
           <div class="stream-header-row">
             <div class="streamer-identity">
-              <div class="streamer-avatar" style="background:${escapeHtml(channel.avatar_color)}">
-                <img src="/public/logo.png" alt="">
-              </div>
+              <div class="streamer-avatar" style="background:${escapeHtml(ch.avatar_color)}"><img src="/public/logo.png" alt=""></div>
               <div>
-                <h1 class="stream-title">${escapeHtml(channel.title)}</h1>
+                <h1 class="stream-title" data-channel-title>${escapeHtml(ch.title)}</h1>
                 <div class="stream-meta-tags">
-                  <strong>${escapeHtml(channel.name)}</strong>
-                  <span>&middot;</span>
-                  <span class="tag-badge category">${escapeHtml(channel.category)}</span>
-                  ${tags.map((tag) => `<span class="tag-badge">${escapeHtml(tag)}</span>`).join("")}
+                  <strong>${escapeHtml(ch.name)}</strong>
+                  <span class="tag-badge category">${escapeHtml(ch.category)}</span>
+                  ${ch.tagsList.map((tag) => `<span class="tag-badge">${escapeHtml(tag)}</span>`).join("")}
                 </div>
               </div>
             </div>
             <div class="stream-actions">
-              <a class="button btn-hot" href="${withLang(req, "/multistream")}">🎛️ ${t.multistreamAdd}</a>
-              <a class="button btn-pink" href="${withLang(req, `/studio?channel=${encodeURIComponent(channel.slug)}`)}">🎥 Broadcast Here</a>
+              ${followButton(req, ch, ch.followers)}
+              ${canManage(getUser(req), ch) ? `<a class="button btn-hot" href="${withLang(req, `/studio?channel=${ch.slug}`)}">🎥 ${L("Studio", "Studio")}</a>` : ""}
             </div>
           </div>
-          <p style="margin:12px 0 0;opacity:0.9;">${escapeHtml(channel.bio)}</p>
+          <p class="stream-bio">${escapeHtml(ch.bio)}</p>
         </div>
 
-        <!-- LIVE STREAM SEJBOMETER™ -->
         <div class="sejbometer-card">
-          <div class="sejbometer-top">
-            <h2>⚡ ${t.meterTitle}</h2>
-            <span style="font-size:14px;font-weight:700;">${t.meterSub}</span>
-          </div>
+          <div class="sejbometer-top"><h2>⚡ ${t.meterTitle}</h2><span>${t.meterSub}</span></div>
           <div class="meter-track">
-            <div class="meter-fill ${meterPct >= 95 ? "maxed" : ""}" data-meter-fill style="width:${meterPct}%"></div>
-            <div class="meter-percent-label" data-meter-label>${meterPct}% SEJBOSEJBO</div>
+            <div class="meter-fill ${ch.sejbometer >= 95 ? "maxed" : ""}" data-meter-fill style="width:${ch.sejbometer}%"></div>
+            <div class="meter-percent-label" data-meter-label>${ch.sejbometer}% SEJBOSEJBO</div>
           </div>
           <div class="sejbometer-controls">
             <div class="vote-buttons-pair">
-              <button type="button" class="btn-lime" data-sejbo-vote="up">
-                ▲ ${t.sejboVoteUp} (<span data-sejbo-up>${channel.sejbo_up}</span>)
-              </button>
-              <button type="button" class="btn-danger" data-sejbo-vote="down">
-                ▼ ${t.sejboVoteDown} (<span data-sejbo-down>${channel.sejbo_down}</span>)
-              </button>
+              <button type="button" class="btn-lime" data-sejbo-vote="up">▲ ${t.sejboVoteUp} (<span data-sejbo-up>${ch.sejbo_up}</span>)</button>
+              <button type="button" class="btn-danger" data-sejbo-vote="down">▼ ${t.sejboVoteDown} (<span data-sejbo-down>${ch.sejbo_down}</span>)</button>
             </div>
             <div class="reaction-strip">
-              <button type="button" class="reaction-btn" data-send-reaction="🎭" title="Sejbo">🎭</button>
-              <button type="button" class="reaction-btn" data-send-reaction="🧢" title="Bottle Cap">🧢</button>
-              <button type="button" class="reaction-btn" data-send-reaction="⚡" title="Microwave">⚡</button>
-              <button type="button" class="reaction-btn" data-send-reaction="🔥" title="Fire">🔥</button>
-              <button type="button" class="reaction-btn" data-send-reaction="💦" title="The Sweat">💦</button>
-              <button type="button" class="reaction-btn" data-send-reaction="🧠" title="Brain.exe">🧠</button>
+              ${reactions.map((r) => `<button type="button" class="reaction-btn" data-send-reaction="${r}" aria-label="${r}">${r}</button>`).join("")}
             </div>
           </div>
         </div>
       </div>
-
-      <!-- RIGHT COLUMN: LIVE CHAOS CHAT & BOTTLE CAP REWARDS -->
-      <aside class="chat-column">
-        <div class="chat-header">
-          <span>💬 ${t.chatTitle}</span>
-          <span style="font-size:13px;">#${escapeHtml(channel.slug)}</span>
-        </div>
-        ${channel.pinned_message ? `<div class="chat-pinned-banner" data-pinned-banner>📌 ${escapeHtml(channel.pinned_message)}</div>` : ""}
-        ${pollHtml}
-        <div class="chat-messages" data-chat-messages>
-          ${chatRowsHtml}
-        </div>
-
-        <!-- EMOTE PICKER DRAWER -->
-        <div class="chat-drawer" data-emotes-drawer hidden>
-          <strong style="display:block;margin-bottom:6px;font-size:13px;">CLICK TO INSERT EMOTE:</strong>
-          <div class="emote-picker-grid">
-            <button type="button" class="emote-pick-btn" data-insert-emote=":sejbo:">🎭 :sejbo:</button>
-            <button type="button" class="emote-pick-btn" data-insert-emote=":nebo:">🚫 :nebo:</button>
-            <button type="button" class="emote-pick-btn" data-insert-emote=":cap:">🧢 :cap:</button>
-            <button type="button" class="emote-pick-btn" data-insert-emote=":sweat:">💦 :sweat:</button>
-            <button type="button" class="emote-pick-btn" data-insert-emote=":brain:">🧠 :brain:</button>
-            <button type="button" class="emote-pick-btn" data-insert-emote=":microwave:">⚡ :microwave:</button>
-            <button type="button" class="emote-pick-btn" data-insert-emote=":cat:">🐱 :cat:</button>
-            <button type="button" class="emote-pick-btn" data-insert-emote=":fire:">🔥 :fire:</button>
-          </div>
-        </div>
-
-        <!-- CHAOS REWARDS DRAWER (SPEND BOTTLE CAPS) -->
-        <div class="chat-drawer" data-rewards-drawer hidden>
-          <strong style="display:block;margin-bottom:6px;font-size:13px;">🧢 ${t.redeemTitle}:</strong>
-          <div class="rewards-grid">
-            <button type="button" class="reward-btn btn-hot" data-redeem-reward="microwave" data-cost="20">
-              <span>⚡ ${t.redeemAlertMicrowave}</span> <span>20 🧢</span>
-            </button>
-            <button type="button" class="reward-btn btn-pink" data-redeem-reward="brain" data-cost="30">
-              <span>🧠 ${t.redeemAlertBrain}</span> <span>30 🧢</span>
-            </button>
-            <button type="button" class="reward-btn btn-lime" data-redeem-reward="cap" data-cost="25">
-              <span>🧢 ${t.redeemAlertCap}</span> <span>25 🧢</span>
-            </button>
-            <button type="button" class="reward-btn btn-orange" data-redeem-reward="confetti" data-cost="35">
-              <span>🎉 ${t.redeemAlertConfetti}</span> <span>35 🧢</span>
-            </button>
-            <button type="button" class="reward-btn btn-danger" data-redeem-reward="siren" data-cost="50">
-              <span>🚨 ${t.redeemAlertSiren}</span> <span>50 🧢</span>
-            </button>
-          </div>
-        </div>
-
-        <form class="chat-composer" data-chat-form>
-          <div class="chat-composer-top">
-            <input type="text" class="chat-nick-input" data-chat-nick maxlength="24" placeholder="Nickname">
-            <button type="button" class="btn-hot" style="padding:5px 10px;font-size:13px;" data-toggle-emotes>🎭 ${t.emotesTitle}</button>
-            <button type="button" class="btn-lime" style="padding:5px 10px;font-size:13px;margin-left:auto;" data-toggle-rewards>🧢 Rewards</button>
-          </div>
-          <div class="chat-input-row">
-            <input type="text" data-chat-input maxlength="360" placeholder="${escapeHtml(t.chatPlaceholder)}" autocomplete="off">
-            <button type="submit" class="btn-pink">${t.chatSend}</button>
-          </div>
-        </form>
-      </aside>
+      ${chatColumn(req, ch)}
     </div>
 
-    <!-- BELOW STREAM DECK: OTHER LIVE CHANNELS & RECENT CLIPS -->
     <div class="below-stream-deck">
-      <div class="section-head">
-        <h2>📡 ${t.browseHeading}</h2>
-        <a class="button btn-hot" href="${withLang(req, "/browse")}">View All Channels</a>
-      </div>
-      <div class="grid-channels">
-        ${otherChannels.map((ch) => `
-          <a class="card" href="${withLang(req, `/live/${encodeURIComponent(ch.slug)}`)}">
-            <div class="card-media">
-              <canvas class="player-canvas" data-synth-canvas data-synth-preset="${escapeHtml(ch.synth_preset)}" data-stream-title="${escapeHtml(ch.title)}"></canvas>
-              <div class="card-overlay-top">
-                <span class="hud-live-badge" style="font-size:12px;padding:2px 7px;">● LIVE</span>
-                <span class="hud-viewer-badge" style="font-size:12px;padding:2px 7px;">👁️ ${ch.viewers}</span>
-              </div>
-            </div>
-            <strong>${escapeHtml(ch.name)}</strong>
-            <span style="font-size:14px;margin:4px 0;">${escapeHtml(ch.title)}</span>
-            <span class="tag-badge category" style="align-self:flex-start;margin-top:auto;">${escapeHtml(ch.category)}</span>
-          </a>
-        `).join("")}
-      </div>
-
-      <div class="section-head">
-        <h2>✂️ ${t.clipsHeading}</h2>
-        <a class="button btn-pink" href="${withLang(req, "/clips")}">All Clips & Upload</a>
-      </div>
-      <div class="grid-clips">
-        ${recentClips.map((c) => renderClipCard(c, req)).join("")}
-      </div>
-    </div>
-  `;
-
-  res.send(layout({
-    title: `${channel.name} — LIVE`,
-    body,
-    req,
-    activeNav: "live",
-    activeChannelSlug: channel.slug
+      ${videos.length ? sectionHead(`🎞️ ${L("Videos from", "Videi kanala")} ${escapeHtml(ch.name)}`) + grid(videos.map((v) => videoCard(req, v)), "") : ""}
+      ${sectionHead(`📡 ${t.browseHeading}`, "", `<a class="button btn-hot" href="${withLang(req, "/browse")}">${L("All channels", "Vsi kanali")}</a>`)}
+      ${grid(live.slice(0, 8).map((c) => channelCard(req, c)), L("No other channels yet.", "Drugih kanalov še ni."))}
+      ${latest.length ? sectionHead(`✂️ ${L("Latest videos", "Najnovejši videi")}`, "", `<a class="button btn-pink" href="${withLang(req, "/videos")}">${L("All videos", "Vsi videi")}</a>`) + grid(latest.map((v) => videoCard(req, v)), "") : ""}
+    </div>`
   }));
 }
 
-app.get("/", (req, res) => renderStreamPage(req, res, "sejbosejbo"));
-app.get("/live/:slug", (req, res) => renderStreamPage(req, res, req.params.slug));
+app.get("/", (req, res) => {
+  const channels = getAllChannels();
+  const flagship = channels.find((c) => c.slug === "sejbosejbo");
+  // The house channel goes first, unless it is off air while somebody else is live
+  const featured = flagship?.is_live || !channels[0]?.is_live ? flagship || channels[0] : channels[0];
+  if (!featured) return message(req, res, "SEJBOSEJBO", translator(req)("No channels yet. Create one in the studio.", "Kanalov še ni. Ustvari ga v studiu."));
+  renderStreamPage(req, res, featured);
+});
 
-// --- BROWSE CHANNELS & LAUNCH NEW CHANNEL (/browse) -------------------------
+app.get("/live/:slug", (req, res) => {
+  const channel = findChannel(req.params.slug);
+  if (!channel) return notFound(req, res);
+  renderStreamPage(req, res, channel);
+});
+
+// Chat on its own, for the studio and as an OBS browser dock
+app.get("/chat/:slug", (req, res) => {
+  const channel = findChannel(req.params.slug);
+  if (!channel) return notFound(req, res);
+  const page = layout({ title: `${channel.name} chat`, req, body: "" });
+  res.send(page
+    .replace(/<header[\s\S]*<main>[\s\S]*<\/main>[\s\S]*<\/footer>/, () => chatColumn(req, channel))
+    .replace("<body ", '<body class="chat-only" '));
+});
+
+app.get("/multistream", (req, res) => {
+  const L = translator(req);
+  const channels = getAllChannels().slice(0, 4);
+  res.send(layout({
+    title: "Multi-Sejbo", req, activeNav: "multistream",
+    body: `
+    ${sectionHead("🎛️ MULTI-SEJBO", L("Up to four channels at once. Live channels come first.", "Do štirje kanali hkrati. Najprej tisti v živo."))}
+    <div class="multistream-grid">
+      ${channels.map((ch) => `
+        <div class="multi-slot">
+          <div class="multi-slot-head"><strong>${escapeHtml(ch.name)}</strong>
+            <a class="button btn-pink btn-small" href="${withLang(req, `/live/${ch.slug}`)}">${L("Open", "Odpri")}</a></div>
+          ${livePlayer(req, ch, { muted: true, hud: false })}
+        </div>`).join("")}
+    </div>`
+  }));
+});
+
+app.get("/thumb/:slug.jpg", (req, res) => {
+  const thumb = studioStreams.get(req.params.slug)?.thumb;
+  if (!thumb) return res.sendStatus(404);
+  res.type("jpg").send(thumb);
+});
+
+app.get("/poster/:id.jpg", (req, res) => {
+  const match = findVideo(req.params.id)?.poster_data.match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
+  if (!match) return res.sendStatus(404);
+  res.set("Cache-Control", "public, max-age=86400").type(match[1]).send(Buffer.from(match[2], "base64"));
+});
+
+// OBS video travels through this site, so it works behind one HTTPS address
+app.get("/hls/:slug/:file", wrap(async (req, res) => {
+  const { slug, file } = req.params;
+  if (!RELAY_HLS_URL || !/^[a-z0-9_-]+$/.test(slug) || !/^[\w-][\w.-]*\.(m3u8|mp4|m4s|ts)$/.test(file)) return res.sendStatus(404);
+  const abort = new AbortController();
+  res.on("close", () => abort.abort());
+  let upstream;
+  try {
+    upstream = await fetch(`${RELAY_HLS_URL}/live/${slug}/${file}?${new URLSearchParams(req.query)}`, { signal: abort.signal });
+  } catch {
+    return res.headersSent || res.destroyed ? undefined : res.sendStatus(502);
+  }
+  res.status(upstream.status);
+  res.type(file.endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : upstream.headers.get("content-type") || "video/mp4");
+  if (!upstream.body) return res.end();
+  await pipeline(Readable.fromWeb(upstream.body), res).catch(() => {});
+}));
+
+// --- CHANNEL DIRECTORY, SEARCH, FOLLOWING -----------------------------------
 app.get("/browse", (req, res) => {
   const t = getCopy(req);
-  const channels = getAllChannels();
-
-  const body = `
-    <div class="section-head">
-      <div>
-        <h2>📺 ${t.browseHeading}</h2>
-        <p style="margin:4px 0 0;">${t.browseSub}</p>
-      </div>
-      <a class="button btn-pink" href="${withLang(req, "/studio")}">🎥 ${t.navStudio}</a>
-    </div>
-
-    <div class="grid-channels">
-      ${channels.map((ch) => `
-        <a class="card" href="${withLang(req, `/live/${encodeURIComponent(ch.slug)}`)}">
-          <div class="card-media">
-            <canvas class="player-canvas" data-synth-canvas data-synth-preset="${escapeHtml(ch.synth_preset)}" data-stream-title="${escapeHtml(ch.title)}"></canvas>
-            <div class="card-overlay-top">
-              <span class="hud-live-badge" style="font-size:12px;padding:2px 8px;">● ${ch.is_live ? t.liveBadge : t.offlineBadge}</span>
-              <span class="hud-viewer-badge" style="font-size:12px;padding:2px 8px;">👁️ ${ch.viewers} ${t.viewers}</span>
-            </div>
-            <div class="card-overlay-bottom">
-              <span class="tag-badge">⚡ ${ch.sejbometer}% SEJBO</span>
-            </div>
-          </div>
-          <strong style="font-size:20px;">${escapeHtml(ch.name)}</strong>
-          <p style="margin:6px 0 10px;font-size:15px;">${escapeHtml(ch.title)}</p>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
-            <span class="tag-badge category">${escapeHtml(ch.category)}</span>
-            ${ch.tagsList.map((tag) => `<span class="tag-badge">${escapeHtml(tag)}</span>`).join("")}
-          </div>
-        </a>
-      `).join("")}
-    </div>
-
-    <div class="brutal-box" style="margin-top:32px;max-width:720px;margin-inline:auto;">
-      <h2>➕ CREATE A NEW SEJBOSEJBO CHANNEL</h2>
-      <p>Spin up your own chaotic stream room on this server with its own OBS stream key and Sejbometer.</p>
-      <form method="POST" action="/browse/create" style="display:grid;gap:12px;">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
-          <label><b>Channel Slug (URL)</b><input type="text" name="slug" required placeholder="e.g. burek_gaming" pattern="[a-zA-Z0-9_-]+"></label>
-          <label><b>Display Name</b><input type="text" name="name" required placeholder="BUREK GAMING TV"></label>
+  const L = translator(req);
+  const user = getUser(req);
+  res.send(layout({
+    title: t.browseHeading, req, activeNav: "browse",
+    body: `
+    ${sectionHead(`📺 ${t.browseHeading}`, t.browseSub)}
+    ${grid(getAllChannels().map((ch) => channelCard(req, ch)), L("No channels yet.", "Kanalov še ni."))}
+    ${canCreate(user) ? `
+    <div class="brutal-box medium" id="create">
+      <h2>➕ ${L("CREATE A CHANNEL", "USTVARI KANAL")}</h2>
+      <form method="POST" action="/browse/create" class="form-grid">
+        <div class="two-col">
+          <label><b>${L("Address", "Naslov")} (/live/…)</b><input type="text" name="slug" required maxlength="32" pattern="[a-zA-Z0-9_\\-]+" placeholder="burek_gaming"></label>
+          <label><b>${L("Name", "Ime")}</b><input type="text" name="name" required maxlength="48" placeholder="BUREK GAMING TV"></label>
         </div>
-        <label><b>Stream Title</b><input type="text" name="title" required placeholder="🔴 SPEEDRUNNING MICROWAVE SALAD ANY%"></label>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
-          <label><b>Category</b><input type="text" name="category" value="Just Sejbosejbo"></label>
-          <label><b>Visual Signal Preset</b>
-            <select name="synth_preset">
-              <option value="sejbo_tv">Bouncing Sejbosejbo TV</option>
-              <option value="sweat_rift">Bottle Cap & Rift Radar</option>
-              <option value="microwave_lab">Dr. Mikrovalovka Lab</option>
-              <option value="klet_radio">Klet Bass Spectrum Visualizer</option>
-            </select>
-          </label>
+        <label><b>${L("Stream title", "Naslov streama")}</b><input type="text" name="title" required maxlength="140"></label>
+        <div class="two-col">
+          <label><b>${L("Category", "Kategorija")}</b><input type="text" name="category" maxlength="48" value="Just Sejbosejbo"></label>
+          <label><b>${L("Offline animation", "Animacija, ko ni streama")}</b>
+            <select name="synth_preset">${Object.entries(SYNTH_PRESETS).map(([k, v]) => `<option value="${k}">${escapeHtml(v)}</option>`).join("")}</select></label>
         </div>
-        <button type="submit" class="btn-pink">🚀 LAUNCH CHANNEL</button>
+        <button type="submit" class="btn-pink">🚀 ${L("CREATE CHANNEL", "USTVARI KANAL")}</button>
       </form>
-    </div>
-  `;
-
-  res.send(layout({ title: t.browseHeading, body, req, activeNav: "browse" }));
+    </div>` : ""}`
+  }));
 });
 
 app.post("/browse/create", (req, res) => {
-  const slug = String(req.body.slug || "").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
-  const name = String(req.body.name || slug).trim().slice(0, 48);
-  const title = String(req.body.title || "LIVE SEJBOSEJBO").trim().slice(0, 140);
-  const category = String(req.body.category || "Just Sejbosejbo").trim().slice(0, 48);
-  const preset = ["sejbo_tv", "sweat_rift", "microwave_lab", "klet_radio"].includes(req.body.synth_preset)
-    ? req.body.synth_preset
-    : "sejbo_tv";
-
-  if (!slug) return res.redirect("/browse");
-
-  const existing = db.prepare("SELECT slug FROM channels WHERE slug = ?").get(slug);
-  if (!existing) {
-    db.prepare(`
-      INSERT INTO channels (
-        slug, name, title, category, tags, avatar_color, banner_accent, bio,
-        is_live, stream_mode, synth_preset, hls_url, stream_key,
-        viewers_base, followers, sejbo_up, sejbo_down, slow_mode_sec, pinned_message, started_at
-      ) VALUES (?, ?, ?, ?, ?, '#ff66cc', '#ffe03d', 'Community Sejbosejbo Broadcast', 1, 'synth', ?, '', ?, 15, 42, 12, 1, 0, 'Welcome to the new stream!', ?)
-    `).run(
-      slug,
-      name,
-      title,
-      category,
-      JSON.stringify(["LIVE", "SEJBO"]),
-      preset,
-      "sejbo_live_" + crypto.randomBytes(12).toString("hex"),
-      new Date().toISOString()
-    );
-  }
-  res.redirect(`/live/${encodeURIComponent(slug)}`);
+  const L = translator(req);
+  const user = getUser(req);
+  const refuse = (status, reason) => message(req, res.status(status), L("Channel not created", "Kanal ni ustvarjen"), reason);
+  if (!canCreate(user)) return refuse(403, L("Only admins can create channels here.", "Tu lahko kanale ustvarjajo le administratorji."));
+  const slug = text(req.body.slug, 32).toLowerCase().replace(/[^a-z0-9_-]/g, "");
+  if (!slug) return refuse(400, L("The address needs letters or numbers.", "Naslov mora vsebovati črke ali številke."));
+  const owned = db.prepare("SELECT COUNT(*) AS c FROM channels WHERE owner_id = ?").get(user.id).c;
+  if (user.role !== "admin" && owned >= MAX_CHANNELS_PER_USER) return refuse(403, L("You already have the maximum number of channels.", "Imaš že največje število kanalov."));
+  const created = db.prepare(`
+    INSERT OR IGNORE INTO channels (slug, name, title, category, synth_preset, stream_key, viewers_base, followers,
+      sejbo_up, sejbo_down, started_at, owner_id)
+    VALUES (?, ?, ?, ?, ?, ?, 0, 0, 1, 0, ?, ?)
+  `).run(slug, text(req.body.name, 48) || slug, text(req.body.title, 140) || "LIVE SEJBOSEJBO", text(req.body.category, 48) || "Just Sejbosejbo",
+    Object.hasOwn(SYNTH_PRESETS, String(req.body.synth_preset)) ? req.body.synth_preset : "sejbo_tv", newStreamKey(), new Date().toISOString(), user.id);
+  if (!created.changes) return refuse(409, L("That address is taken.", "Ta naslov je že zaseden."));
+  res.redirect(`/studio?channel=${slug}`);
 });
 
-// --- CLIPS & VODS GALLERY (/clips & /clip/:id) ------------------------------
-app.get("/clips", (req, res) => {
+app.get("/following", (req, res) => {
+  const L = translator(req);
+  const user = getUser(req);
+  const channels = sortChannels(db.prepare("SELECT c.* FROM channels c JOIN follows f ON f.channel_slug = c.slug WHERE f.user_id = ?").all(user.id));
+  const videos = db.prepare(`
+    SELECT v.* FROM clips v JOIN follows f ON f.channel_slug = v.channel_slug
+    WHERE f.user_id = ? AND v.status = 'ready' ORDER BY v.id DESC LIMIT 24`).all(user.id);
+  res.send(layout({
+    title: L("Following", "Spremljam"), req, activeNav: "following",
+    body: `
+    ${sectionHead(`💛 ${L("Channels you follow", "Kanali, ki jih spremljaš")}`)}
+    ${grid(channels.map((c) => channelCard(req, c)), L("You do not follow anyone yet. Press 💛 on a channel.", "Ne spremljaš še nikogar. Na kanalu pritisni 💛."))}
+    ${videos.length ? sectionHead(`🎞️ ${L("Their latest videos", "Njihovi najnovejši videi")}`) + grid(videos.map((v) => videoCard(req, v)), "") : ""}`
+  }));
+});
+
+app.get("/search", (req, res) => {
+  const L = translator(req);
+  const q = text(req.query.q, 80);
+  const like = `%${q.replace(/[\\%_]/g, "\\$&")}%`;
+  const channels = q ? sortChannels(db.prepare(`SELECT * FROM channels WHERE name LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\' OR category LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\' OR slug LIKE ?1 ESCAPE '\\' LIMIT 24`).all(like)) : [];
+  const videos = q ? db.prepare(`SELECT * FROM clips WHERE status = 'ready' AND (title LIKE ?1 ESCAPE '\\' OR description LIKE ?1 ESCAPE '\\' OR channel_name LIKE ?1 ESCAPE '\\' OR creator LIKE ?1 ESCAPE '\\') ORDER BY views DESC LIMIT 48`).all(like) : [];
+  const none = L("Nothing found.", "Ni zadetkov.");
+  res.send(layout({
+    title: L("Search", "Iskanje"), req, activeNav: "search",
+    body: `
+    ${sectionHead(`🔍 ${escapeHtml(q)}`)}
+    ${sectionHead(L("Channels", "Kanali"))}${grid(channels.map((c) => channelCard(req, c)), none)}
+    ${sectionHead(L("Videos", "Videi"))}${grid(videos.map((v) => videoCard(req, v)), none)}`
+  }));
+});
+
+// --- VIDEOS: STREAM RECORDINGS, CLIPS, UPLOADS -------------------------------
+const VIDEO_TYPES = { ".mp4": "mp4", ".mov": "mp4", ".webm": "webm" };
+const videoExt = (file) => path.extname(file.originalname || "").toLowerCase();
+
+// Check the actual file contents, because the name and type are chosen by the uploader
+function isRealVideo(file) {
+  const head = Buffer.alloc(12);
+  const fd = fs.openSync(file.path, "r");
+  try {
+    fs.readSync(fd, head, 0, 12, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return VIDEO_TYPES[videoExt(file)] === "webm" ? head.readUInt32BE(0) === 0x1a45dfa3 : head.toString("latin1", 4, 8) === "ftyp";
+}
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadDir),
+    filename: (_req, file, cb) => cb(null, `up_${Date.now()}_${crypto.randomBytes(4).toString("hex")}${videoExt(file)}`)
+  }),
+  fileFilter: (_req, file, cb) => {
+    if (VIDEO_TYPES[videoExt(file)]) return cb(null, true);
+    cb(Object.assign(new Error("Only MP4, MOV and WebM videos are allowed"), { status: 400 }));
+  },
+  limits: { fileSize: CLIP_UPLOAD_LIMIT_MB * 1024 * 1024, files: 1 }
+});
+
+const PAGE_SIZE = 24;
+app.get(["/videos", "/clips"], (req, res) => {
   const t = getCopy(req);
-  const sort = req.query.sort === "newest" ? "newest" : "top";
-  const clips = db.prepare(
-    sort === "newest"
-      ? "SELECT * FROM clips ORDER BY id DESC"
-      : "SELECT * FROM clips ORDER BY (upvotes - downvotes) DESC, views DESC"
-  ).all();
-  const channels = getAllChannels();
-
-  const body = `
-    <div class="section-head">
-      <div>
-        <h2>✂️ ${t.clipsHeading}</h2>
-        <p style="margin:4px 0 0;">${t.clipsSub}</p>
-      </div>
-      <div style="display:flex;gap:8px;">
-        <a class="button ${sort === "top" ? "btn-hot" : ""}" href="${withLang(req, "/clips?sort=top")}">🔥 Top Voted</a>
-        <a class="button ${sort === "newest" ? "btn-hot" : ""}" href="${withLang(req, "/clips?sort=newest")}">🕒 Newest</a>
-      </div>
+  const L = translator(req);
+  const user = getUser(req);
+  const kind = ["vod", "clip", "upload"].includes(req.query.kind) ? req.query.kind : "";
+  const sort = req.query.sort === "top" ? "top" : "newest";
+  const page = Math.max(1, Math.floor(Number(req.query.page)) || 1);
+  const rows = db.prepare(`
+    SELECT * FROM clips WHERE status = 'ready' AND (?1 = '' OR kind = ?1)
+    ORDER BY ${sort === "top" ? "(upvotes - downvotes) DESC, views DESC," : ""} id DESC LIMIT ?2 OFFSET ?3
+  `).all(kind, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE);
+  const link = (changes, label, active) =>
+    `<a class="button btn-small ${active ? "btn-hot" : ""}" href="${escapeHtml(withLang(req, `/videos?${new URLSearchParams({ kind, sort, ...changes })}`))}">${label}</a>`;
+  const channels = canCreate(user) ? db.prepare("SELECT * FROM channels").all().filter((c) => canManage(user, c)) : [];
+  res.send(layout({
+    title: L("Videos", "Videi"), req, activeNav: "clips",
+    body: `
+    ${sectionHead(`🎞️ ${t.clipsHeading}`, t.clipsSub)}
+    <div class="filter-row">
+      ${link({ kind: "" }, L("All", "Vse"), !kind)}${link({ kind: "vod" }, L("Past streams", "Pretekli streami"), kind === "vod")}
+      ${link({ kind: "clip" }, L("Clips", "Izseki"), kind === "clip")}${link({ kind: "upload" }, L("Uploads", "Naloženo"), kind === "upload")}
+      <span class="bar-space"></span>
+      ${link({ sort: "newest" }, `🕒 ${L("Newest", "Najnovejše")}`, sort === "newest")}${link({ sort: "top" }, `🔥 ${L("Top", "Najboljše")}`, sort === "top")}
     </div>
-
-    <div class="grid-clips">
-      ${clips.map((c) => renderClipCard(c, req)).join("")}
+    ${grid(rows.slice(0, PAGE_SIZE).map((v) => videoCard(req, v)), L("No videos yet. Streams are saved here when they end.", "Videov še ni. Streami se shranijo sem, ko se končajo."))}
+    <div class="filter-row">
+      ${page > 1 ? link({ page: page - 1 }, `← ${L("Previous", "Nazaj")}`) : ""}<span class="bar-space"></span>
+      ${rows.length > PAGE_SIZE ? link({ page: page + 1 }, `${L("Next", "Naprej")} →`) : ""}
     </div>
-
-    <div class="brutal-box" style="margin-top:36px;max-width:680px;margin-inline:auto;">
+    ${channels.length ? `
+    <div class="brutal-box medium">
       <h2>📤 ${t.uploadClipHeading}</h2>
-      <p>${t.uploadClipSub}</p>
-      <form method="POST" action="/clips/upload" enctype="multipart/form-data" style="display:grid;gap:12px;">
-        <label><b>Clip Title</b><input type="text" name="title" required placeholder="Microwaved ice exploded on stream"></label>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
-          <label><b>Channel</b>
-            <select name="channel_slug">
-              ${channels.map((ch) => `<option value="${escapeHtml(ch.slug)}">${escapeHtml(ch.name)}</option>`).join("")}
-            </select>
-          </label>
-          <label><b>Clipped By (Your Nick)</b><input type="text" name="creator" placeholder="AnonSejbo"></label>
-        </div>
-        <label><b>Description / Context</b><textarea name="description" rows="2" placeholder="What happened?"></textarea></label>
-        <label><b>Video File (MP4 / WebM — Optional, uses live signal replay if omitted)</b>
-          <input type="file" name="video" accept="video/mp4,video/webm,video/quicktime">
-        </label>
-        <button type="submit" class="btn-pink">🚀 PUBLISH CLIP TO ARCHIVE</button>
+      <form method="POST" action="/videos/upload" enctype="multipart/form-data" class="form-grid">
+        <label><b>${L("Title", "Naslov")}</b><input type="text" name="title" required maxlength="120"></label>
+        <label><b>${L("Channel", "Kanal")}</b><select name="channel_slug">${channels.map((c) => `<option value="${c.slug}">${escapeHtml(c.name)}</option>`).join("")}</select></label>
+        <label><b>${L("Description", "Opis")}</b><textarea name="description" rows="2" maxlength="2000"></textarea></label>
+        <label><b>${L("Video (MP4, MOV or WebM)", "Video (MP4, MOV ali WebM)")}, max ${CLIP_UPLOAD_LIMIT_MB} MB</b><input type="file" name="video" required accept="video/mp4,video/webm,video/quicktime"></label>
+        <button type="submit" class="btn-pink">🚀 ${L("PUBLISH", "OBJAVI")}</button>
       </form>
-    </div>
-  `;
-
-  res.send(layout({ title: t.clipsHeading, body, req, activeNav: "clips" }));
+    </div>` : ""}`
+  }));
 });
 
-app.post("/clips/upload", upload.single("video"), (req, res) => {
-  const title = String(req.body.title || "Untitled Sejbosejbo Clip").trim().slice(0, 120);
-  const slug = String(req.body.channel_slug || "sejbosejbo");
-  const ch = db.prepare("SELECT * FROM channels WHERE slug = ?").get(slug);
-  const creator = String(req.body.creator || "AnonSejbo").trim().slice(0, 32) || "AnonSejbo";
-  const description = String(req.body.description || "").trim().slice(0, 500);
-  const filename = req.file ? req.file.filename : "";
+function saveVideo({ channel, title, description = "", user, filename, poster = "", duration = 0, kind }) {
+  return Number(db.prepare(`
+    INSERT INTO clips (channel_slug, channel_name, title, description, creator, filename, poster_data, synth_preset,
+      duration_sec, views, upvotes, downvotes, featured, created_at, kind, user_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
+  `).run(channel.slug, channel.name, title, description, user.username, filename, poster, channel.synth_preset, duration,
+    new Date().toISOString(), kind, user.id).lastInsertRowid);
+}
 
-  const info = db.prepare(`
-    INSERT INTO clips (
-      channel_slug, channel_name, title, description, creator,
-      filename, poster_data, synth_preset, duration_sec, views, upvotes, downvotes, featured, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, '', ?, 25, 1, 1, 0, 0, ?)
-  `).run(
-    slug,
-    ch ? ch.name : "SEJBOSEJBO OFFICIAL",
-    title,
-    description,
-    creator,
-    filename,
-    ch ? ch.synth_preset : "sejbo_tv",
-    new Date().toISOString()
-  );
-
-  res.redirect(`/clip/${info.lastInsertRowid}`);
-});
-
-app.get("/clip/:id", (req, res) => {
-  const id = Number(req.params.id);
-  const clip = db.prepare("SELECT * FROM clips WHERE id = ?").get(id);
-  if (!clip) return res.status(404).send("Clip not found");
-
-  db.prepare("UPDATE clips SET views = views + 1 WHERE id = ?").run(id);
-  const comments = db.prepare("SELECT * FROM clip_comments WHERE clip_id = ? ORDER BY id DESC").all(id);
-
-  const playerHtml = clip.filename
-    ? `<video class="player-video" src="/uploads/${escapeHtml(clip.filename)}" controls autoplay playsinline></video>`
-    : `<canvas class="player-canvas" data-synth-canvas data-synth-preset="${escapeHtml(clip.synth_preset)}" data-stream-title="${escapeHtml(clip.title)}"></canvas>`;
-
-  const body = `
-    <div style="max-width:960px;margin:0 auto;">
-      <div class="player-frame">
-        ${playerHtml}
-      </div>
-      <div class="stream-info-card">
-        <div class="stream-header-row">
-          <div>
-            <span class="tag-badge category">${escapeHtml(clip.channel_name)}</span>
-            <h1 class="stream-title" style="margin-top:8px;">${escapeHtml(clip.title)}</h1>
-            <p style="margin:4px 0;opacity:0.8;">Clipped by <b>${escapeHtml(clip.creator)}</b> &middot; ${clip.views + 1} views &middot; ${formatDate(clip.created_at)}</p>
-          </div>
-          <div class="vote-row" data-clip-vote-widget data-clip-id="${clip.id}" style="margin:0;">
-            <button type="button" class="btn-lime" data-vote="1">▲ SEJ BO (<span data-vote-up>${clip.upvotes}</span>)</button>
-            <button type="button" class="btn-danger" data-vote="-1">▼ SEJ NE BO (<span data-vote-down>${clip.downvotes}</span>)</button>
-            <a class="button btn-hot" href="/live/${encodeURIComponent(clip.channel_slug)}">🔴 Watch Channel Live</a>
-          </div>
-        </div>
-        ${clip.description ? `<p style="margin-top:12px;padding:12px;border:2px dashed var(--line);background:var(--panel-alt);">${escapeHtml(clip.description)}</p>` : ""}
-      </div>
-
-      <div class="brutal-box" style="margin-top:20px;">
-        <h3>💬 COMMENTS (${comments.length})</h3>
-        <form method="POST" action="/clip/${clip.id}/comment" style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">
-          <input type="text" name="author" placeholder="Nickname" style="width:160px;" value="AnonSejbo">
-          <input type="text" name="body" required placeholder="Declare this clip Sejbosejbo..." style="flex:1;">
-          <button type="submit" class="btn-pink">Post Comment</button>
-        </form>
-        <div style="display:grid;gap:8px;">
-          ${comments.map((cm) => `
-            <div class="chat-msg">
-              <strong style="color:var(--pink);">${escapeHtml(cm.author)}:</strong> ${escapeHtml(cm.body)}
-              <span style="float:right;font-size:12px;opacity:0.65;">${formatDate(cm.created_at)}</span>
-            </div>
-          `).join("") || "<p>No comments yet. Be the first brave soul.</p>"}
-        </div>
-      </div>
-    </div>
-  `;
-
-  res.send(layout({ title: clip.title, body, req, activeNav: "clips" }));
-});
-
-app.post("/clip/:id/comment", (req, res) => {
-  const id = Number(req.params.id);
-  const author = String(req.body.author || "AnonSejbo").trim().slice(0, 28) || "AnonSejbo";
-  const body = String(req.body.body || "").trim().slice(0, 400);
-  if (body) {
-    db.prepare("INSERT INTO clip_comments (clip_id, author, body, created_at) VALUES (?, ?, ?, ?)").run(
-      id, author, body, new Date().toISOString()
-    );
+app.post("/videos/upload", (req, res, next) => {
+  if (canCreate(getUser(req))) return next();
+  message(req, res.status(403), "403", translator(req)("Only admins can upload videos here.", "Tu lahko videe nalagajo le administratorji."));
+}, rateLimit("upload", 10, 10 * 60000), upload.single("video"), (req, res) => {
+  const L = translator(req);
+  const channel = findChannel(req.body.channel_slug);
+  const problem = !req.file || !isRealVideo(req.file)
+    ? L("That file is not a real MP4, MOV or WebM video.", "Ta datoteka ni pravi video MP4, MOV ali WebM.")
+    : !canManage(getUser(req), channel) ? L("You cannot upload to that channel.", "Na ta kanal ne moreš nalagati.") : "";
+  if (problem) {
+    if (req.file) fs.rmSync(req.file.path, { force: true });
+    return message(req, res.status(400), L("Upload failed", "Nalaganje ni uspelo"), problem);
   }
-  res.redirect(`/clip/${id}`);
+  const id = saveVideo({
+    channel, user: getUser(req), filename: req.file.filename, kind: "upload",
+    title: text(req.body.title, 120) || "Untitled Sejbosejbo", description: text(req.body.description, 2000)
+  });
+  res.redirect(`/watch/${id}`);
 });
 
-// --- MULTI-SEJBO 2x2 QUAD STREAM WALL (/multistream) ------------------------
-app.get("/multistream", (req, res) => {
-  const channels = getAllChannels();
-  const slots = [0, 1, 2, 3].map((idx) => channels[idx % channels.length]);
-
-  const body = `
-    <div class="section-head">
+app.get(["/watch/:id", "/clip/:id"], (req, res) => {
+  const L = translator(req);
+  const user = getUser(req);
+  const clip = findVideo(req.params.id);
+  if (!clip) return notFound(req, res);
+  if (allow(`view:${clip.id}:${req.ip}`, 1, 3600000)) {
+    db.prepare("UPDATE clips SET views = views + 1 WHERE id = ?").run(clip.id);
+    clip.views += 1;
+  }
+  const channel = findChannel(clip.channel_slug);
+  const comments = db.prepare("SELECT * FROM clip_comments WHERE clip_id = ? ORDER BY id DESC LIMIT 200").all(clip.id);
+  const next = db.prepare(`
+    SELECT * FROM clips WHERE status = 'ready' AND id <> ? ORDER BY channel_slug = ? DESC, id DESC LIMIT 8`).all(clip.id, clip.channel_slug);
+  const editor = canEditVideo(user, clip);
+  res.send(layout({
+    title: clip.title, req, activeNav: "clips", activeChannelSlug: clip.channel_slug,
+    meta: {
+      description: clip.description || `${clip.channel_name} — ${clip.title}`, type: "video.other",
+      image: SITE_URL && clip.poster_data ? `${SITE_URL}/poster/${clip.id}.jpg` : ""
+    },
+    body: `
+    <div class="watch-layout">
       <div>
-        <h2>🎛️ MULTI-SEJBO QUAD MONITOR WALL</h2>
-        <p style="margin:4px 0 0;">Watch 4 simultaneous Sejbosejbo broadcasts at once. Maximum sensory overload.</p>
-      </div>
-      <a class="button btn-hot" href="/">Back to Single Stage</a>
-    </div>
-    <div class="multistream-grid">
-      ${slots.map((ch, idx) => `
-        <div class="multi-slot">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-            <strong>SLOT #${idx + 1}: ${escapeHtml(ch.name)}</strong>
-            <span class="hud-live-badge" style="font-size:12px;padding:1px 7px;">👁️ ${ch.viewers}</span>
-          </div>
-          <div class="player-frame" style="box-shadow:none;">
-            <canvas class="player-canvas" data-synth-canvas data-synth-preset="${escapeHtml(ch.synth_preset)}" data-stream-title="${escapeHtml(ch.title)}"></canvas>
-            <div class="player-crt-scanlines"></div>
-          </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
-            <span style="font-size:13px;">${escapeHtml(ch.title).slice(0, 56)}...</span>
-            <a class="button btn-pink" style="padding:4px 10px;font-size:13px;" href="/live/${encodeURIComponent(ch.slug)}">Open Chat</a>
-          </div>
+        <div class="player-frame">
+          ${clip.filename
+            ? `<video class="player-video" src="/uploads/${escapeHtml(clip.filename)}" ${clip.poster_data ? `poster="/poster/${clip.id}.jpg"` : ""} controls autoplay playsinline></video>`
+            : synth(clip.synth_preset, clip.title)}
         </div>
-      `).join("")}
-    </div>
-  `;
-
-  res.send(layout({ title: "Multi-Sejbo Quad View", body, req, activeNav: "multistream" }));
+        <div class="stream-info-card">
+          <h1 class="stream-title">${escapeHtml(clip.title)}</h1>
+          <p>${clip.views} ${L("views", "ogledov")} &middot; ${formatDate(clip.created_at)}${clip.kind === "clip" ? ` &middot; ${L("clipped by", "izrezal/a")} <b>${escapeHtml(clip.creator)}</b>` : ""}</p>
+          <div class="stream-header-row">
+            <div class="stream-actions">
+              ${channel ? `<a class="button btn-hot" href="${withLang(req, `/live/${channel.slug}`)}">📺 ${escapeHtml(channel.name)}</a>${followButton(req, channel, withLiveInfo(channel).followers)}` : ""}
+            </div>
+            <div class="stream-actions" data-clip-vote-widget data-clip-id="${clip.id}">
+              <button type="button" class="btn-lime" data-vote="1">▲ SEJ BO <span data-vote-up>${clip.upvotes}</span></button>
+              <button type="button" class="btn-danger" data-vote="-1">▼ NE BO <span data-vote-down>${clip.downvotes}</span></button>
+              <button type="button" data-share data-done="${L("✓ LINK COPIED", "✓ KOPIRANO")}">🔗 ${L("SHARE", "DELI")}</button>
+            </div>
+          </div>
+          ${clip.description ? `<p class="video-description">${escapeHtml(clip.description)}</p>` : ""}
+          ${editor ? `
+          <details><summary>${L("Edit video", "Uredi video")}</summary>
+            <form method="POST" action="/watch/${clip.id}/edit" class="form-grid">
+              <label><b>${L("Title", "Naslov")}</b><input type="text" name="title" required maxlength="120" value="${escapeHtml(clip.title)}"></label>
+              <label><b>${L("Description", "Opis")}</b><textarea name="description" rows="3" maxlength="2000">${escapeHtml(clip.description)}</textarea></label>
+              <button type="submit" class="btn-lime">${L("Save", "Shrani")}</button>
+            </form>
+            <form method="POST" action="/watch/${clip.id}/delete" data-confirm="${L("Delete this video for good?", "Dokončno izbrišem ta video?")}">
+              <button type="submit" class="btn-danger">${L("Delete video", "Izbriši video")}</button></form>
+          </details>` : ""}
+        </div>
+        <div class="brutal-box">
+          <h3>💬 ${L("COMMENTS", "KOMENTARJI")} (${comments.length})</h3>
+          ${user
+            ? `<form method="POST" action="/watch/${clip.id}/comment" class="comment-form">
+                <input type="text" name="body" required maxlength="400" aria-label="${L("Comment", "Komentar")}" placeholder="${L("Declare this Sejbosejbo...", "Razglasi to za Sejbosejbo...")}">
+                <button type="submit" class="btn-pink">${L("Post", "Objavi")}</button></form>`
+            : `<p><a href="${withLang(req, `/login?next=/watch/${clip.id}`)}">${L("Log in to comment", "Prijavi se za komentiranje")}</a></p>`}
+          ${comments.map((c) => `
+            <div class="chat-msg comment">
+              <div><strong>${escapeHtml(c.author)}</strong> <small>${formatDate(c.created_at)}</small><br>${escapeHtml(c.body)}</div>
+              ${editor || (user && c.user_id === user.id) ? `<form method="POST" action="/watch/${clip.id}/comment/${c.id}/delete"><button type="submit" class="btn-small" aria-label="${L("Delete comment", "Izbriši komentar")}">✕</button></form>` : ""}
+            </div>`).join("")}
+        </div>
+      </div>
+      <aside class="up-next"><h3>${L("UP NEXT", "NAPREJ")}</h3>${next.map((v) => videoCard(req, v)).join("")}</aside>
+    </div>`
+  }));
 });
 
-// --- STREAMER STUDIO & OBS / OWNCAST INGEST (/studio) -----------------------
+function ownVideo(req, res, next) {
+  const clip = findVideo(req.params.id);
+  if (!clip) return notFound(req, res);
+  if (!canEditVideo(getUser(req), clip)) return res.status(403).json({ error: "Not allowed" });
+  req.clip = clip;
+  next();
+}
+
+app.post("/watch/:id/edit", requireLogin, ownVideo, (req, res) => {
+  db.prepare("UPDATE clips SET title = ?, description = ? WHERE id = ?")
+    .run(text(req.body.title, 120) || req.clip.title, text(req.body.description, 2000), req.clip.id);
+  res.redirect(303, `/watch/${req.clip.id}`);
+});
+
+app.post("/watch/:id/delete", requireLogin, ownVideo, (req, res) => {
+  deleteVideo(req.clip.id);
+  res.redirect(303, "/videos");
+});
+
+app.post("/watch/:id/comment", requireLogin, rateLimit("comment", 10, 60000), (req, res) => {
+  const clip = findVideo(req.params.id);
+  if (!clip) return notFound(req, res);
+  const user = getUser(req);
+  const body = text(req.body.body, 400);
+  if (body) {
+    db.prepare("INSERT INTO clip_comments (clip_id, author, body, created_at, user_id) VALUES (?, ?, ?, ?, ?)")
+      .run(clip.id, user.username, body, new Date().toISOString(), user.id);
+  }
+  res.redirect(303, `/watch/${clip.id}`);
+});
+
+app.post("/watch/:id/comment/:comment/delete", requireLogin, (req, res) => {
+  const clip = findVideo(req.params.id);
+  const comment = clip && db.prepare("SELECT * FROM clip_comments WHERE id = ? AND clip_id = ?").get(Number(req.params.comment) || 0, clip.id);
+  if (!comment) return notFound(req, res);
+  const user = getUser(req);
+  if (comment.user_id !== user.id && !canEditVideo(user, clip)) return res.status(403).json({ error: "Not allowed" });
+  db.prepare("DELETE FROM clip_comments WHERE id = ?").run(comment.id);
+  res.redirect(303, `/watch/${clip.id}`);
+});
+
+// --- STUDIO -----------------------------------------------------------------
 app.get("/studio", (req, res) => {
   const t = getCopy(req);
-  const channels = getAllChannels();
-  const selectedSlug = req.query.channel || "sejbosejbo";
-  const channel = channels.find((c) => c.slug === selectedSlug) || channels[0];
+  const L = translator(req);
+  const user = getUser(req);
+  const channels = db.prepare("SELECT * FROM channels ORDER BY owner_id = ? DESC, name").all(user.id).filter((c) => canManage(user, c));
+  if (!channels.length) {
+    if (canCreate(user)) return res.redirect("/browse#create");
+    return message(req, res, t.studioHeading, L("You do not have a channel. Ask the site owner to make you one.", "Nimaš kanala. Prosi lastnika strani, da ti ga ustvari."));
+  }
+  const channel = channels.find((c) => c.slug === req.query.channel) || channels.find((c) => c.slug === "sejbosejbo") || channels[0];
+  const poll = activePoll(channel.slug);
+  const field = (name) => `<input type="hidden" name="slug" value="${channel.slug}">${name ? `<input type="hidden" name="action" value="${name}">` : ""}`;
 
-  const body = `
-    <div class="section-head">
-      <div>
-        <h2>🎥 ${t.studioHeading}</h2>
-        <p style="margin:4px 0 0;">${t.studioSub}</p>
-      </div>
-      <a class="button btn-lime" href="/live/${encodeURIComponent(channel.slug)}">👁️ Open Public Stream Page</a>
-    </div>
-
-    <div class="studio-grid" data-broadcaster-studio>
-      <!-- LEFT: BROWSER WEBCAM / SCREEN SHARE / SYNTH LIVE BROADCASTER -->
-      <div class="brutal-box">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
-          <h3 style="margin:0;">${t.browserBroadcastHeading}</h3>
-          <span class="tag-badge" data-studio-status style="background:var(--hot);">STANDBY (READY TO STREAM)</span>
-        </div>
-
-        <div class="player-frame" style="margin-bottom:14px;">
-          <canvas class="player-canvas" data-studio-canvas data-synth-canvas data-synth-preset="${escapeHtml(channel.synth_preset)}" data-stream-title="${escapeHtml(channel.title)}"></canvas>
-          <video class="player-video" data-studio-video autoplay muted playsinline hidden></video>
-        </div>
-
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
-          <button type="button" class="btn-hot" data-start-camera>${t.startCamera}</button>
-          <button type="button" class="btn-cyan" data-start-screen>${t.startScreen}</button>
-          <button type="button" class="btn-lime" data-start-synth>${t.startSynth}</button>
-        </div>
-
-        <div style="display:grid;gap:10px;">
-          <label>
-            <b>Target Channel to Broadcast Into:</b>
-            <select data-studio-channel>
-              ${channels.map((ch) => `<option value="${escapeHtml(ch.slug)}" ${ch.slug === channel.slug ? "selected" : ""}>${escapeHtml(ch.name)} (/live/${escapeHtml(ch.slug)})</option>`).join("")}
-            </select>
-          </label>
-          <label>
-            <b>Live Lower-Third Banner Text (Rendered on Stream):</b>
-            <input type="text" data-studio-overlay value="CERTIFIED SEJBOSEJBO BROADCAST — VOTE ▲ SEJ BO!">
-          </label>
-          <div style="display:flex;gap:10px;margin-top:6px;">
-            <button type="button" class="btn-danger" style="font-size:20px;padding:12px 22px;width:100%;" data-studio-golive>${t.goLiveBtn}</button>
-            <button type="button" class="btn-hot" style="font-size:20px;padding:12px 22px;width:100%;" data-studio-stop hidden>${t.stopLiveBtn}</button>
+  res.send(layout({
+    title: t.studioHeading, req, activeNav: "studio", activeChannelSlug: channel.slug, scripts: ["studio.js"],
+    body: `
+    ${sectionHead(`🎥 ${t.studioHeading}`, "", `
+      <form action="/studio" class="filter-row">
+        <select name="channel" data-auto-submit aria-label="${L("Channel", "Kanal")}">${channels.map((c) => `<option value="${c.slug}" ${c.slug === channel.slug ? "selected" : ""}>${escapeHtml(c.name)}</option>`).join("")}</select>
+        <a class="button btn-lime" href="/live/${channel.slug}" target="_blank">👁️ ${L("Public page", "Javna stran")}</a>
+      </form>`)}
+    <div class="studio-grid">
+      <div class="stack">
+        <div class="brutal-box" data-studio data-channel-slug="${channel.slug}"
+          data-msg-insecure="${L("Browsers only allow the camera on HTTPS addresses or localhost. Open the site through HTTPS, or stream with OBS.", "Brskalniki dovolijo kamero le na naslovih HTTPS ali localhost. Odpri stran prek HTTPS ali streamaj z OBS.")}"
+          data-msg-unsupported="${L("This browser cannot broadcast. Use Chrome, Edge or Firefox on a computer.", "Ta brskalnik ne more oddajati. Uporabi Chrome, Edge ali Firefox na računalniku.")}"
+          data-msg-slow="${L("Your upload is too slow for this quality.", "Tvoja povezava je prepočasna za to kakovost.")}"
+          data-msg-retry="${L("Connection lost, reconnecting...", "Povezava prekinjena, ponovno povezovanje...")}"
+          data-msg-failed="${L("Connection lost. Press Go live to try again.", "Povezava prekinjena. Pritisni gumb za ponovni začetek.")}">
+          <div class="studio-status">
+            <span class="tag-badge" data-studio-status data-live="🔴 ${L("LIVE", "V ŽIVO")}" data-standby="${L("READY", "PRIPRAVLJENO")}">${L("READY", "PRIPRAVLJENO")}</span>
+            <span data-studio-stats></span>
+          </div>
+          <div class="player-frame">
+            ${synth(channel.synth_preset, channel.title, "data-studio-canvas")}
+            <video class="player-video" data-studio-video autoplay muted playsinline hidden></video>
+          </div>
+          <p role="alert" class="form-error" data-studio-message hidden></p>
+          <div class="filter-row">
+            <button type="button" class="btn-hot" data-source="camera">${t.startCamera}</button>
+            <button type="button" class="btn-cyan" data-source="screen">${t.startScreen}</button>
+            <button type="button" class="btn-lime" data-source="synth">${t.startSynth}</button>
+          </div>
+          <div class="form-grid">
+            <div class="two-col">
+              <label><b>${L("Camera", "Kamera")}</b><select data-camera-select></select></label>
+              <label><b>${L("Microphone", "Mikrofon")}</b><select data-mic-select></select></label>
+            </div>
+            <div class="two-col">
+              <label><b>${L("Quality", "Kakovost")}</b><select data-quality>
+                <option value="480">480p, 1.2 Mbit/s</option><option value="720" selected>720p, 2.5 Mbit/s</option><option value="1080">1080p, 5 Mbit/s</option></select></label>
+              <div><b>${L("Sound", "Zvok")}</b>
+                <div class="filter-row"><button type="button" class="btn-small" data-mic-mute aria-pressed="false" data-on="🎙️ ${L("Mic on", "Mikrofon vklopljen")}" data-off="🔇 ${L("Mic muted", "Mikrofon izklopljen")}">🎙️ ${L("Mic on", "Mikrofon vklopljen")}</button>
+                <div class="level-track" aria-hidden="true"><div data-level></div></div></div></div>
+            </div>
+            <label><b>${L("Banner on the video", "Napis na videu")}</b><input type="text" data-studio-overlay maxlength="120" placeholder="VOTE ▲ SEJ BO!"></label>
+            <label class="check"><input type="checkbox" data-record checked> ${L("Save the stream as a video afterwards", "Po koncu shrani stream kot video")}</label>
+            <button type="button" class="btn-danger btn-big" data-studio-golive>${t.goLiveBtn}</button>
+            <button type="button" class="btn-hot btn-big" data-studio-stop hidden>${t.stopLiveBtn}</button>
           </div>
         </div>
+        <iframe class="studio-chat" src="${withLang(req, `/chat/${channel.slug}`)}" title="${t.chatTitle}"></iframe>
       </div>
 
-      <!-- RIGHT: OBS STUDIO / OWNCAST RTMP & CHANNEL SETTINGS -->
-      <div style="display:grid;gap:18px;align-content:start;">
+      <div class="stack">
         <div class="brutal-box">
-          <h3>📡 ${t.obsConfigHeading}</h3>
-          <p style="font-size:14px;">Stream from <b>OBS Studio</b>, <b>Streamlabs</b>, or <b>Owncast/MediaMTX</b> relay:</p>
-          <div style="display:grid;gap:10px;">
-            <div>
-              <b style="font-size:14px;">${t.rtmpUrlLabel}:</b>
-              <div class="code-box">rtmp://${escapeHtml(req.hostname || "localhost")}:1935/live</div>
+          <h3>⚙️ ${L("STREAM SETTINGS", "NASTAVITVE STREAMA")}</h3>
+          <form method="POST" action="/studio/update" class="form-grid">
+            ${field()}
+            <label><b>${L("Title", "Naslov")}</b><input type="text" name="title" required maxlength="140" value="${escapeHtml(channel.title)}"></label>
+            <div class="two-col">
+              <label><b>${L("Category", "Kategorija")}</b><input type="text" name="category" maxlength="48" value="${escapeHtml(channel.category)}"></label>
+              <label><b>${L("Tags, separated by commas", "Oznake, ločene z vejico")}</b><input type="text" name="tags" maxlength="120" value="${escapeHtml(parseTags(channel.tags).join(", "))}"></label>
             </div>
-            <div>
-              <b style="font-size:14px;">${t.streamKeyLabel} (${escapeHtml(channel.slug)}):</b>
-              <div class="code-box">${escapeHtml(channel.stream_key)}</div>
-            </div>
-          </div>
-
-          <form method="POST" action="/studio/update" style="display:grid;gap:10px;margin-top:16px;border-top:3px solid var(--line);padding-top:14px;">
-            <input type="hidden" name="slug" value="${escapeHtml(channel.slug)}">
-            <label><b>Stream Title</b><input type="text" name="title" value="${escapeHtml(channel.title)}"></label>
-            <label><b>Category</b><input type="text" name="category" value="${escapeHtml(channel.category)}"></label>
-            <label><b>Pinned Chat Banner</b><input type="text" name="pinned_message" value="${escapeHtml(channel.pinned_message)}"></label>
-            <label><b>${t.hlsUrlLabel}</b>
-              <input type="text" name="hls_url" value="${escapeHtml(channel.hls_url)}" placeholder="https://your-owncast-or-hls-server/hls/stream.m3u8">
-            </label>
-            <button type="submit" class="btn-pink">💾 SAVE STREAM SETTINGS</button>
+            <label><b>${L("About", "O kanalu")}</b><textarea name="bio" rows="2" maxlength="500">${escapeHtml(channel.bio)}</textarea></label>
+            <label><b>${L("Pinned chat message", "Pripeto sporočilo")}</b><input type="text" name="pinned_message" maxlength="200" value="${escapeHtml(channel.pinned_message)}"></label>
+            <label><b>${L("Chat slow mode", "Počasni klepet")}</b><select name="slow_mode_sec">${[0, 3, 5, 10, 30, 60, 120].map((s) => `<option value="${s}" ${s === channel.slow_mode_sec ? "selected" : ""}>${s ? `${s} s` : L("Off", "Izklopljen")}</option>`).join("")}</select></label>
+            ${user.role === "admin" ? `<label><b>${t.hlsUrlLabel}</b><input type="url" name="hls_url" maxlength="300" value="${escapeHtml(channel.hls_url)}" placeholder="https://example.com/live.m3u8"><small>${L("Shows this channel as always live. Leave empty for OBS and studio streams.", "Kanal bo vedno prikazan v živo. Za OBS in studio pusti prazno.")}</small></label>` : ""}
+            <button type="submit" class="btn-pink">💾 ${L("SAVE", "SHRANI")}</button>
           </form>
         </div>
 
         <div class="brutal-box">
-          <h3>📊 START A LIVE CHAT PREDICTION</h3>
-          <form method="POST" action="/studio/poll" style="display:grid;gap:10px;">
-            <input type="hidden" name="channel_slug" value="${escapeHtml(channel.slug)}">
-            <label><b>Question</b><input type="text" name="question" required placeholder="WILL THE SALAD SURVIVE 60 SECONDS IN THE MICROWAVE?"></label>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-              <label><b>Option A</b><input type="text" name="option_a" value="100% SEJ BO"></label>
-              <label><b>Option B</b><input type="text" name="option_b" value="SEJ NE BO (COOKED)"></label>
-            </div>
-            <button type="submit" class="btn-lime">📊 LAUNCH LIVE POLL</button>
-          </form>
+          <h3>📡 OBS</h3>
+          <p>${L("In OBS open Settings, Stream, pick Custom and fill in:", "V OBS odpri Settings, Stream, izberi Custom in vpiši:")}</p>
+          <b>${t.rtmpUrlLabel}</b><div class="code-box">${escapeHtml(RTMP_PUBLIC_URL || `rtmp://${req.hostname}:1935/live`)}</div>
+          <b>${t.streamKeyLabel}</b>
+          <details class="code-box"><summary>${L("Show (keep it secret)", "Pokaži (ne deli z nikomer)")}</summary>${escapeHtml(`${channel.slug}?key=${channel.stream_key}`)}</details>
+          <p><small>${process.env.RELAY_API_URL ? L("The channel goes live by itself a few seconds after you start OBS. Set the keyframe interval to 2 s.", "Kanal gre v živo sam, nekaj sekund po zagonu OBS. Keyframe interval nastavi na 2 s.") : L("The OBS relay is not connected on this server. Start it with Docker Compose.", "OBS relay na tem strežniku ni povezan. Zaženi ga z Docker Compose.")}</small></p>
+          <form method="POST" action="/studio/action" data-confirm="${L("The old key stops working. Continue?", "Stari ključ ne bo več deloval. Nadaljujem?")}">${field("regen_key")}<button type="submit" class="btn-small">🔑 ${t.regenerateKey}</button></form>
+        </div>
+
+        <div class="brutal-box">
+          <h3>📊 ${t.pollHeading}</h3>
+          ${poll ? `<p><b>${escapeHtml(poll.question)}</b><br>${escapeHtml(poll.option_a)}: ${poll.votes_a} &middot; ${escapeHtml(poll.option_b)}: ${poll.votes_b}</p>
+            <form method="POST" action="/studio/action">${field("close_poll")}<button type="submit" class="btn-hot">${t.pollEnd}</button></form>` : `
+          <form method="POST" action="/studio/poll" class="form-grid">
+            ${field()}
+            <label><b>${L("Question", "Vprašanje")}</b><input type="text" name="question" required maxlength="120"></label>
+            <div class="two-col"><label><b>A</b><input type="text" name="option_a" required maxlength="40" value="SEJ BO"></label>
+              <label><b>B</b><input type="text" name="option_b" required maxlength="40" value="SEJ NE BO"></label></div>
+            <button type="submit" class="btn-lime">📊 ${t.pollCreate}</button>
+          </form>`}
+        </div>
+
+        <div class="brutal-box">
+          <h3>🧹 ${L("MODERATION", "MODERIRANJE")}</h3>
+          <p>${L("Point at a chat message to delete it, mute its author for 10 minutes or ban them.", "Pomakni se na sporočilo, da ga izbrišeš, avtorja utišaš za 10 minut ali mu prepoveš klepet.")}</p>
+          <div class="filter-row">
+            <form method="POST" action="/studio/action" data-confirm="${L("Delete all chat messages?", "Izbrišem vsa sporočila?")}">${field("clear_chat")}<button type="submit" class="btn-hot btn-small">${L("Clear chat", "Počisti klepet")}</button></form>
+            <form method="POST" action="/studio/action">${field("clear_bans")}<button type="submit" class="btn-small">${L("Lift all chat bans", "Odpravi vse prepovedi")}</button></form>
+            <form method="POST" action="/studio/action" data-confirm="${L("Delete this channel with all its videos and chat? This cannot be undone.", "Izbrišem kanal z vsemi videi in klepetom? Tega ni mogoče razveljaviti.")}">${field("delete_channel")}<button type="submit" class="btn-danger btn-small">${L("Delete channel", "Izbriši kanal")}</button></form>
+          </div>
         </div>
       </div>
-    </div>
-  `;
-
-  res.send(layout({ title: t.studioHeading, body, req, activeNav: "studio", activeChannelSlug: channel.slug }));
+    </div>`
+  }));
 });
 
-app.post("/studio/update", (req, res) => {
-  const slug = String(req.body.slug || "sejbosejbo");
-  const title = String(req.body.title || "").trim().slice(0, 140);
-  const category = String(req.body.category || "Just Sejbosejbo").trim().slice(0, 48);
-  const pinned = String(req.body.pinned_message || "").trim().slice(0, 200);
-  const hlsUrl = String(req.body.hls_url || "").trim().slice(0, 300);
+function ownChannel(req, res, next) {
+  const channel = findChannel(req.body.slug);
+  if (!canManage(getUser(req), channel)) return res.status(403).json({ error: "Not your channel" });
+  req.channel = channel;
+  next();
+}
 
-  db.prepare(`
-    UPDATE channels
-    SET title = COALESCE(NULLIF(?, ''), title),
-        category = ?,
-        pinned_message = ?,
-        hls_url = ?
-    WHERE slug = ?
-  `).run(title, category, pinned, hlsUrl, slug);
-
-  res.redirect(`/live/${encodeURIComponent(slug)}`);
+app.post("/studio/update", ownChannel, (req, res) => {
+  const { channel, body } = req;
+  const hls = text(body.hls_url, 300);
+  const hlsUrl = getUser(req).role !== "admin" ? channel.hls_url : /^https?:\/\//i.test(hls) ? hls : "";
+  const title = text(body.title, 140) || channel.title;
+  const pinned = text(body.pinned_message, 200);
+  const tags = text(body.tags, 120).split(",").map((s) => s.trim()).filter(Boolean).slice(0, 6);
+  db.prepare(`UPDATE channels SET title = ?, category = ?, tags = ?, bio = ?, pinned_message = ?, slow_mode_sec = ?, hls_url = ?, started_at = ? WHERE slug = ?`)
+    .run(title, text(body.category, 48) || "Just Sejbosejbo", JSON.stringify(tags), text(body.bio, 500), pinned,
+      Math.min(Math.max(Math.floor(Number(body.slow_mode_sec)) || 0, 0), 600), hlsUrl,
+      hlsUrl !== channel.hls_url ? new Date().toISOString() : channel.started_at, channel.slug);
+  broadcastToChannel(channel.slug, { type: "channel_update", title, pinned });
+  res.redirect(303, `/studio?channel=${channel.slug}`);
 });
 
-app.post("/studio/poll", (req, res) => {
-  const slug = String(req.body.channel_slug || "sejbosejbo");
-  const question = String(req.body.question || "IS THIS SEJBOSEJBO?").trim().slice(0, 120);
-  const optA = String(req.body.option_a || "SEJ BO").trim().slice(0, 40);
-  const optB = String(req.body.option_b || "SEJ NE BO").trim().slice(0, 40);
-
+app.post("/studio/poll", ownChannel, (req, res) => {
+  const { slug } = req.channel;
   db.prepare("UPDATE polls SET status = 'closed' WHERE channel_slug = ?").run(slug);
-  db.prepare(`
-    INSERT INTO polls (channel_slug, question, option_a, option_b, votes_a, votes_b, status, created_at)
-    VALUES (?, ?, ?, ?, 1, 1, 'open', ?)
-  `).run(slug, question, optA, optB, new Date().toISOString());
-
-  res.redirect(`/live/${encodeURIComponent(slug)}`);
+  db.prepare("INSERT INTO polls (channel_slug, question, option_a, option_b, created_at) VALUES (?, ?, ?, ?, ?)")
+    .run(slug, text(req.body.question, 120) || "SEJBOSEJBO?", text(req.body.option_a, 40) || "SEJ BO", text(req.body.option_b, 40) || "SEJ NE BO", new Date().toISOString());
+  broadcastToChannel(slug, { type: "poll", poll: activePoll(slug) });
+  res.redirect(303, `/studio?channel=${slug}`);
 });
 
-// --- THE SWEAT / BOTTLE CAP 24/7 LIVE SHRINE (/sweat) -----------------------
+app.post("/studio/action", ownChannel, (req, res) => {
+  const { channel } = req;
+  const { slug } = channel;
+  const { action } = req.body;
+  if (action === "regen_key") {
+    db.prepare("UPDATE channels SET stream_key = ? WHERE slug = ?").run(newStreamKey(), slug);
+  } else if (action === "close_poll") {
+    db.prepare("UPDATE polls SET status = 'closed' WHERE channel_slug = ?").run(slug);
+    broadcastToChannel(slug, { type: "poll", poll: null });
+  } else if (action === "clear_chat") {
+    db.prepare("DELETE FROM chat_messages WHERE channel_slug = ?").run(slug);
+    broadcastToChannel(slug, { type: "chat_clear" });
+  } else if (action === "clear_bans") {
+    db.prepare("DELETE FROM chat_bans WHERE channel_slug = ?").run(slug);
+  } else if (action === "delete_channel") {
+    if (getLive(channel)) return message(req, res.status(409), "409", translator(req)("Stop the live stream first.", "Najprej ustavi stream."));
+    deleteChannel(slug);
+    return res.redirect(303, "/browse");
+  }
+  res.redirect(303, `/studio?channel=${slug}`);
+});
+
+// --- THE SWEAT / BOTTLE CAP SHRINE (/sweat) ---------------------------------
 app.get("/sweat", (req, res) => {
   const t = getCopy(req);
   const worships = getMetaInt("cap_worships", 4209);
@@ -913,7 +924,7 @@ app.get("/sweat", (req, res) => {
       </div>
 
       <div class="player-frame" style="max-width:860px;margin:0 auto 24px;border-color:var(--hot);">
-        <canvas class="player-canvas" data-synth-canvas data-synth-preset="sweat_rift" data-stream-title="THE BOTTLE CAP — 0 BLINKS — NOT FOR SALE"></canvas>
+        ${synth("sweat_rift", "THE BOTTLE CAP — 0 BLINKS — NOT FOR SALE")}
         <div class="player-crt-scanlines"></div>
       </div>
 
@@ -949,194 +960,227 @@ app.get("/sweat", (req, res) => {
   res.send(layout({ title: "THE SWEAT — Bottle Cap Cam", body, req, activeNav: "sweat", activeChannelSlug: "the_sweat" }));
 });
 
-// --- ADMIN MODERATION & STREAM CONTROL (/admin) -----------------------------
+// --- ADMIN ------------------------------------------------------------------
 app.get("/admin", (req, res) => {
+  const L = translator(req);
   const channels = getAllChannels();
-  const clips = db.prepare("SELECT * FROM clips ORDER BY id DESC LIMIT 20").all();
-
-  const body = `
-    <div class="section-head">
-      <h2>🛡️ SEJBOSEJBO.TV ADMIN & MODERATION</h2>
-    </div>
+  const videos = db.prepare("SELECT * FROM clips WHERE status = 'ready' ORDER BY id DESC LIMIT 30").all();
+  const users = db.prepare("SELECT * FROM users WHERE id > 0 ORDER BY id DESC LIMIT 200").all();
+  const disk = fs.statfsSync(uploadDir);
+  const used = fs.readdirSync(uploadDir).reduce((sum, f) => sum + fs.statSync(path.join(uploadDir, f)).size, 0);
+  const gb = (bytes) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  const action = (id, name, label, color, confirm = "") => `
+    <form method="POST" action="/admin/user" ${confirm ? `data-confirm="${confirm}"` : ""}><input type="hidden" name="id" value="${id}">
+      <button type="submit" name="action" value="${name}" class="btn-small ${color}">${label}</button></form>`;
+  res.send(layout({
+    title: "Admin", req, activeNav: "admin",
+    body: `
+    ${sectionHead("🛡️ ADMIN", `${L("Videos use", "Videi zasedajo")} ${gb(used)}, ${L("free on disk", "prosto na disku")}: ${gb(disk.bavail * disk.bsize)}. ${L("Viewers now", "Gledalcev zdaj")}: ${channels.reduce((sum, c) => sum + c.viewers, 0)}.`)}
     <div class="studio-grid">
-      <div class="brutal-box">
-        <h3>📡 CHANNELS & STREAM KEYS</h3>
-        <div style="display:grid;gap:12px;">
-          ${channels.map((ch) => `
-            <div style="border:2px solid var(--line);padding:10px;background:var(--panel-alt);">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <strong>${escapeHtml(ch.name)} (/live/${escapeHtml(ch.slug)})</strong>
-                <span class="tag-badge">⚡ ${ch.sejbometer}%</span>
-              </div>
-              <div style="font-family:monospace;font-size:13px;margin:6px 0;">Key: ${escapeHtml(ch.stream_key)}</div>
-              <form method="POST" action="/admin/channel-action" style="display:flex;gap:6px;flex-wrap:wrap;">
-                <input type="hidden" name="slug" value="${escapeHtml(ch.slug)}">
-                <button type="submit" name="action" value="clear_chat" class="btn-hot" style="font-size:12px;padding:4px 8px;">🧹 Clear Chat</button>
-                <button type="submit" name="action" value="max_meter" class="btn-pink" style="font-size:12px;padding:4px 8px;">🚨 Force 100% Sejbometer</button>
-                <button type="submit" name="action" value="regen_key" class="btn-lime" style="font-size:12px;padding:4px 8px;">🔑 New Stream Key</button>
-              </form>
-            </div>
-          `).join("")}
+      <div class="stack">
+        <div class="brutal-box"><h3>📡 ${L("CHANNELS", "KANALI")} (${channels.length})</h3>
+          ${channels.map((c) => `<div class="admin-row"><div><strong>${c.is_live ? "🔴 " : ""}${escapeHtml(c.name)}</strong><br><small>/live/${c.slug} &middot; 💛 ${c.followers} &middot; ${L("owner", "lastnik")}: ${escapeHtml(db.prepare("SELECT username FROM users WHERE id = ?").get(c.owner_id)?.username || "?")}</small></div>
+            <a class="button btn-small btn-hot" href="/studio?channel=${c.slug}">${L("Manage", "Uredi")}</a></div>`).join("")}
+          <a class="button btn-pink" href="/browse#create">➕ ${L("New channel", "Nov kanal")}</a>
+        </div>
+        <div class="brutal-box"><h3>👥 ${L("ACCOUNTS", "RAČUNI")} (${users.length})</h3>
+          ${users.map((u) => `<div class="admin-row"><div><strong>${escapeHtml(u.username)}</strong> ${u.role === "admin" ? "🛡️" : ""}${u.banned ? "🚫" : ""}<br><small>${formatDate(u.created_at)} &middot; ${u.caps} 🧢</small></div>
+            <div class="filter-row">
+              ${action(u.id, u.banned ? "unban" : "ban", u.banned ? L("Unblock", "Odblokiraj") : L("Block", "Blokiraj"), "btn-hot")}
+              ${action(u.id, "reset", L("New password", "Novo geslo"), "")}
+              ${action(u.id, "delete", L("Delete", "Izbriši"), "btn-danger", L("Delete this account with its channels and videos?", "Izbrišem račun s kanali in videi?"))}
+            </div></div>`).join("") || `<p>${L("No accounts yet.", "Računov še ni.")}</p>`}
         </div>
       </div>
-
-      <div class="brutal-box">
-        <h3>✂️ MANAGE CLIPS (${clips.length})</h3>
-        <div style="display:grid;gap:8px;">
-          ${clips.map((c) => `
-            <div style="display:flex;justify-content:space-between;align-items:center;border:2px solid var(--line);padding:8px;">
-              <div>
-                <strong>#${c.id} ${escapeHtml(c.title)}</strong>
-                <div style="font-size:12px;">by ${escapeHtml(c.creator)} &middot; ▲ ${c.upvotes} ▼ ${c.downvotes}</div>
-              </div>
-              <form method="POST" action="/admin/delete-clip">
-                <input type="hidden" name="id" value="${c.id}">
-                <button type="submit" class="btn-danger" style="font-size:12px;padding:4px 8px;">Delete</button>
-              </form>
-            </div>
-          `).join("")}
-        </div>
+      <div class="brutal-box"><h3>🎞️ ${L("LATEST VIDEOS", "NAJNOVEJŠI VIDEI")}</h3>
+        ${videos.map((v) => `<div class="admin-row"><div><a href="/watch/${v.id}"><strong>${escapeHtml(v.title)}</strong></a><br><small>${escapeHtml(v.creator)} &middot; ${formatDuration(v.duration_sec)} &middot; ${v.views} 👁️</small></div>
+          <form method="POST" action="/watch/${v.id}/delete" data-confirm="${L("Delete this video for good?", "Dokončno izbrišem ta video?")}"><button type="submit" class="btn-danger btn-small">${L("Delete", "Izbriši")}</button></form></div>`).join("") || `<p>${L("No videos yet.", "Videov še ni.")}</p>`}
       </div>
-    </div>
-  `;
-
-  res.send(layout({ title: "Admin Dashboard", body, req, activeNav: "admin" }));
+    </div>`
+  }));
 });
 
-app.post("/admin/channel-action", (req, res) => {
-  const { slug, action } = req.body;
-  if (action === "clear_chat") {
-    db.prepare("DELETE FROM chat_messages WHERE channel_slug = ?").run(slug);
-  } else if (action === "max_meter") {
-    db.prepare("UPDATE channels SET sejbo_up = 500, sejbo_down = 1 WHERE slug = ?").run(slug);
-    broadcastToChannel(slug, {
-      type: "alert",
-      reward: "siren",
-      author: "ADMIN",
-      text: "🚨 ADMIN OVERRIDE: 100% MAXIMUM SEJBOSEJBO ACTIVATED! 🚨"
-    });
-  } else if (action === "regen_key") {
-    const newKey = "sejbo_live_" + crypto.randomBytes(12).toString("hex");
-    db.prepare("UPDATE channels SET stream_key = ? WHERE slug = ?").run(newKey, slug);
+app.post("/admin/user", wrap(async (req, res) => {
+  const L = translator(req);
+  const user = db.prepare("SELECT * FROM users WHERE id = ? AND id > 0").get(Number(req.body.id) || 0);
+  if (!user) return res.redirect(303, "/admin");
+  const { action } = req.body;
+  if (action === "ban" || action === "unban") {
+    db.prepare("UPDATE users SET banned = ? WHERE id = ?").run(action === "ban" ? 1 : 0, user.id);
+    if (action === "ban") kickUser(user.id);
+  } else if (action === "reset") {
+    const password = crypto.randomBytes(9).toString("base64url");
+    db.prepare("UPDATE users SET pass_hash = ? WHERE id = ?").run(await hashPassword(password), user.id);
+    kickUser(user.id);
+    return message(req, res, L("New password", "Novo geslo"), `${user.username}: ${password}`);
+  } else if (action === "delete" && !deleteUser(user.id)) {
+    return message(req, res.status(409), "409", L("One of their channels is live. Block the account first.", "Eden od njihovih kanalov je v živo. Najprej blokiraj račun."));
   }
-  res.redirect("/admin");
-});
+  res.redirect(303, "/admin");
+}));
 
-app.post("/admin/delete-clip", (req, res) => {
-  const id = Number(req.body.id);
-  db.prepare("DELETE FROM clips WHERE id = ?").run(id);
-  res.redirect("/admin");
-});
+// --- JSON REST API (/api/v1/*) ----------------------------------------------
+// Channel rows contain the secret stream key, so public fields are listed explicitly
+function publicChannel(ch) {
+  const { slug, name, title, category, tags, tagsList, avatar_color, banner_accent, bio, is_live, live, synth_preset, hls_url,
+    followers, sejbo_up, sejbo_down, slow_mode_sec, pinned_message, viewers, sejbometer } = ch;
+  return { slug, name, title, category, tags, tagsList, avatar_color, banner_accent, bio, is_live, live, synth_preset, hls_url,
+    followers, sejbo_up, sejbo_down, slow_mode_sec, pinned_message, viewers, sejbometer };
+}
 
-// --- JSON REST API (/api/v1/* — Owncast & Sejbosejbo App Compatible) --------
-app.get("/health", (_req, res) => res.json({ ok: true, service: "sejbosejbo-live", version: VERSION }));
+app.get("/health", (_req, res) => {
+  db.prepare("SELECT 1").get();
+  res.json({ ok: true, service: "sejbosejbo-live", version: VERSION });
+});
 
 app.get("/api/v1/status", (_req, res) => {
   const channels = getAllChannels();
   const main = channels[0];
   res.json({
-    online: Boolean(main?.is_live),
-    viewerCount: main?.viewers || 0,
-    streamTitle: main?.title || "SEJBOSEJBO.TV",
-    sejbometer: main?.sejbometer || 100,
-    version: VERSION,
-    channels
+    online: Boolean(main?.is_live), viewerCount: main?.viewers || 0, streamTitle: main?.title || "",
+    sejbometer: main?.sejbometer || 0, version: VERSION, channels: channels.map(publicChannel)
   });
 });
 
-app.get("/api/v1/channels", (_req, res) => {
-  res.json({ channels: getAllChannels() });
+app.get("/api/v1/channels", (_req, res) => res.json({ channels: getAllChannels().map(publicChannel) }));
+
+app.get("/api/v1/videos", (_req, res) => {
+  const videos = db.prepare(`
+    SELECT id, channel_slug, channel_name, title, description, creator, kind, filename, duration_sec, views, upvotes, downvotes, created_at,
+      poster_data <> '' AS has_poster FROM clips WHERE status = 'ready' ORDER BY id DESC LIMIT 50`).all();
+  res.json({ videos: videos.map(({ filename, has_poster, ...v }) => ({ ...v, url: filename ? `/uploads/${filename}` : null, poster: has_poster ? `/poster/${v.id}.jpg` : null })) });
 });
 
-app.post("/api/v1/channels/:slug/vote", (req, res) => {
-  const slug = req.params.slug;
-  const dir = req.body?.direction === "down" ? "down" : "up";
-  if (dir === "up") {
-    db.prepare("UPDATE channels SET sejbo_up = sejbo_up + 1 WHERE slug = ?").run(slug);
-  } else {
-    db.prepare("UPDATE channels SET sejbo_down = sejbo_down + 1 WHERE slug = ?").run(slug);
+// MediaMTX asks here before accepting an OBS stream (authMethod: http). Watching is public.
+app.post("/api/v1/ingest/auth", (req, res) => {
+  const { action, path: streamPath, query } = req.body || {};
+  // "api" is only reachable inside the Docker network, see docker-compose.yml
+  if (["read", "playback", "api"].includes(action)) return res.sendStatus(200);
+  const slug = String(streamPath || "").match(/^live\/([a-z0-9_-]+)$/)?.[1];
+  const channel = action === "publish" && slug ? findChannel(slug) : null;
+  const blocked = channel && db.prepare("SELECT banned FROM users WHERE id = ?").get(channel.owner_id)?.banned;
+  const key = new URLSearchParams(String(query || "")).get("key") || "";
+  res.sendStatus(channel && !blocked && safeEqual(key, channel.stream_key) ? 200 : 401);
+});
+
+app.post("/api/v1/channels/:slug/follow", rateLimit("follow", 30, 60000), requireLogin, (req, res) => {
+  const channel = findChannel(req.params.slug);
+  if (!channel) return res.status(404).json({ error: "Channel not found" });
+  const { id } = getUser(req);
+  const following = Boolean(req.body?.follow);
+  if (following) db.prepare("INSERT OR IGNORE INTO follows (user_id, channel_slug, created_at) VALUES (?, ?, ?)").run(id, channel.slug, new Date().toISOString());
+  else db.prepare("DELETE FROM follows WHERE user_id = ? AND channel_slug = ?").run(id, channel.slug);
+  res.json({ ok: true, following, followers: withLiveInfo(channel).followers });
+});
+
+app.post("/api/v1/channels/:slug/vote", rateLimit("vote", 30, 60000), (req, res) => {
+  const column = req.body?.direction === "down" ? "sejbo_down" : "sejbo_up";
+  db.prepare(`UPDATE channels SET ${column} = ${column} + 1 WHERE slug = ?`).run(req.params.slug);
+  const meter = broadcastMeter(req.params.slug);
+  if (!meter) return res.status(404).json({ error: "Channel not found" });
+  res.json({ ok: true, ...meter });
+});
+
+app.post("/api/v1/polls/:id/vote", rateLimit("poll", 10, 60000), (req, res) => {
+  const poll = db.prepare("SELECT * FROM polls WHERE id = ? AND status = 'open'").get(Number(req.params.id) || 0);
+  if (!poll) return res.status(404).json({ error: "Poll is closed" });
+  const user = getUser(req);
+  const voted = db.prepare("INSERT OR IGNORE INTO poll_votes (poll_id, voter) VALUES (?, ?)").run(poll.id, user ? `u${user.id}` : guestKey(req.ip));
+  if (!voted.changes) return res.status(409).json({ error: "You already voted" });
+  const column = req.body?.option === "b" ? "votes_b" : "votes_a";
+  db.prepare(`UPDATE polls SET ${column} = ${column} + 1 WHERE id = ?`).run(poll.id);
+  const updated = activePoll(poll.channel_slug);
+  broadcastToChannel(poll.channel_slug, { type: "poll", poll: updated });
+  res.json({ ok: true, poll: updated });
+});
+
+// Saves the last 30 seconds of a studio stream
+app.post("/api/v1/channels/:slug/clip", rateLimit("clip", 5, 60000), requireLogin, wrap(async (req, res) => {
+  const L = translator(req);
+  const channel = findChannel(req.params.slug);
+  if (!channel || !getLive(channel)) return res.status(409).json({ error: L("This channel is not live.", "Ta kanal ni v živo.") });
+  const stream = studioStreams.get(channel.slug);
+  if (!stream) return res.status(409).json({ error: L("Clips work for studio streams only, not for OBS streams yet.", "Izseki delujejo le za streame iz studia, za OBS še ne.") });
+  const clip = await stream.saveClip();
+  if (!clip) return res.status(409).json({ error: L("Nothing to clip yet.", "Ni še česa izrezati.") });
+  const id = saveVideo({ channel, user: getUser(req), kind: "clip", title: text(req.body?.title, 120) || channel.title, ...clip });
+  res.json({ ok: true, id, url: `/watch/${id}` });
+}));
+
+app.post("/api/v1/clips/:id/vote", rateLimit("clipvote", 30, 60000), (req, res) => {
+  const clip = findVideo(req.params.id);
+  if (!clip) return res.status(404).json({ error: "Video not found" });
+  const user = getUser(req);
+  const voter = user ? `u${user.id}` : guestKey(req.ip);
+  const value = [1, -1].includes(Number(req.body?.value)) ? Number(req.body.value) : 0;
+  const before = db.prepare("SELECT value FROM clip_votes WHERE clip_id = ? AND device_id = ?").get(clip.id, voter)?.value || 0;
+  if (value) db.prepare("INSERT OR REPLACE INTO clip_votes (clip_id, device_id, value) VALUES (?, ?, ?)").run(clip.id, voter, value);
+  else db.prepare("DELETE FROM clip_votes WHERE clip_id = ? AND device_id = ?").run(clip.id, voter);
+  const upvotes = Math.max(0, clip.upvotes + (value === 1) - (before === 1));
+  const downvotes = Math.max(0, clip.downvotes + (value === -1) - (before === -1));
+  db.prepare("UPDATE clips SET upvotes = ?, downvotes = ? WHERE id = ?").run(upvotes, downvotes, clip.id);
+  res.json({ ok: true, id: clip.id, value, upvotes, downvotes });
+});
+
+app.post("/api/v1/cap/worship", rateLimit("worship", 60, 60000), (req, res) => {
+  const user = getUser(req);
+  // The shrine pays out at most ten times an hour
+  const caps = user ? addCaps(user.id, allow(`bow:${user.id}`, 10, 3600000) ? 10 : 0) : undefined;
+  res.json({ ok: true, count: incrementMeta("cap_worships", 1, 4209), caps });
+});
+
+// --- SEARCH ENGINES, ERRORS, START ------------------------------------------
+app.get("/robots.txt", (_req, res) => {
+  res.type("txt").send(`User-agent: *\nDisallow: /admin\nDisallow: /studio\nDisallow: /account\nDisallow: /chat/\nDisallow: /search\n${SITE_URL ? `Sitemap: ${SITE_URL}/sitemap.xml\n` : ""}`);
+});
+
+app.get("/sitemap.xml", (req, res) => {
+  if (!SITE_URL) return notFound(req, res);
+  const urls = ["/", "/browse", "/videos", "/sweat",
+    ...db.prepare("SELECT slug FROM channels").all().map((c) => `/live/${c.slug}`),
+    ...db.prepare("SELECT id FROM clips WHERE status = 'ready' ORDER BY id DESC LIMIT 5000").all().map((v) => `/watch/${v.id}`)];
+  res.type("xml").send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.map((u) => `<url><loc>${escapeHtml(SITE_URL + u)}</loc></url>`).join("")}</urlset>`);
+});
+
+app.use(notFound);
+
+// Never show stack traces to visitors
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status || (err.code === "LIMIT_FILE_SIZE" ? 413 : err instanceof multer.MulterError ? 400 : 500);
+  if (status >= 500) console.error(err);
+  res.status(status).send(status >= 500 ? "Something broke. Very Sejbosejbo." : escapeHtml(err.message));
+});
+
+function housekeeping() {
+  deleteOldRecordings();
+  // Keep the last 500 chat messages of each channel
+  for (const { slug } of db.prepare("SELECT slug FROM channels").all()) {
+    db.prepare(`DELETE FROM chat_messages WHERE channel_slug = ?1 AND id <= (
+      SELECT id FROM chat_messages WHERE channel_slug = ?1 ORDER BY id DESC LIMIT 1 OFFSET 500)`).run(slug);
   }
-  const ch = db.prepare("SELECT * FROM channels WHERE slug = ?").get(slug);
-  if (!ch) return res.status(404).json({ error: "Channel not found" });
-
-  const sejbometer = computeSejbometer(ch);
-  broadcastToChannel(slug, {
-    type: "meter",
-    sejbometer,
-    sejboUp: ch.sejbo_up,
-    sejboDown: ch.sejbo_down
-  });
-  res.json({ ok: true, sejbometer, sejboUp: ch.sejbo_up, sejboDown: ch.sejbo_down });
-});
-
-app.post("/api/v1/polls/:id/vote", (req, res) => {
-  const id = Number(req.params.id);
-  const opt = req.body?.option === "b" ? "b" : "a";
-  if (opt === "a") {
-    db.prepare("UPDATE polls SET votes_a = votes_a + 1 WHERE id = ?").run(id);
-  } else {
-    db.prepare("UPDATE polls SET votes_b = votes_b + 1 WHERE id = ?").run(id);
-  }
-  const poll = db.prepare("SELECT * FROM polls WHERE id = ?").get(id);
-  if (poll) {
-    broadcastToChannel(poll.channel_slug, { type: "poll_update", poll });
-  }
-  res.json({ ok: true, poll });
-});
-
-app.post("/api/v1/clips/instant", (req, res) => {
-  const slug = String(req.body?.channel_slug || "sejbosejbo");
-  const ch = db.prepare("SELECT * FROM channels WHERE slug = ?").get(slug);
-  const title = String(req.body?.title || "Instant Sejbosejbo Clip").trim().slice(0, 120);
-  const creator = String(req.body?.creator || "AnonSejbo").trim().slice(0, 32);
-  const posterData = String(req.body?.poster_data || "").startsWith("data:image/")
-    ? String(req.body.poster_data).slice(0, 500000)
-    : "";
-
-  const info = db.prepare(`
-    INSERT INTO clips (
-      channel_slug, channel_name, title, description, creator,
-      filename, poster_data, synth_preset, duration_sec, views, upvotes, downvotes, featured, created_at
-    ) VALUES (?, ?, ?, 'Captured live from stream.', ?, '', ?, ?, 24, 1, 1, 0, 0, ?)
-  `).run(
-    slug,
-    ch ? ch.name : "SEJBOSEJBO OFFICIAL",
-    title,
-    creator,
-    posterData,
-    ch ? ch.synth_preset : "sejbo_tv",
-    new Date().toISOString()
-  );
-
-  res.json({ ok: true, id: Number(info.lastInsertRowid), clipUrl: `/clip/${info.lastInsertRowid}` });
-});
-
-app.post("/api/v1/clips/:id/vote", (req, res) => {
-  const clipId = Number(req.params.id);
-  const deviceId = String(req.get("X-Device-Id") || "anon").slice(0, 64);
-  const value = [1, -1, 0].includes(Number(req.body?.value)) ? Number(req.body.value) : 0;
-
-  if (value === 0) {
-    db.prepare("DELETE FROM clip_votes WHERE clip_id = ? AND device_id = ?").run(clipId, deviceId);
-  } else {
-    db.prepare(`
-      INSERT INTO clip_votes (clip_id, device_id, value) VALUES (?, ?, ?)
-      ON CONFLICT(clip_id, device_id) DO UPDATE SET value = excluded.value
-    `).run(clipId, deviceId, value);
-  }
-
-  const up = db.prepare("SELECT COUNT(*) as c FROM clip_votes WHERE clip_id = ? AND value = 1").get(clipId).c;
-  const down = db.prepare("SELECT COUNT(*) as c FROM clip_votes WHERE clip_id = ? AND value = -1").get(clipId).c;
-  db.prepare("UPDATE clips SET upvotes = ?, downvotes = ? WHERE id = ?").run(up, down, clipId);
-
-  res.json({ ok: true, id: clipId, upvotes: up, downvotes: down });
-});
-
-app.post("/api/v1/cap/worship", (_req, res) => {
-  const count = incrementMeta("cap_worships", 1, 4209);
-  res.json({ ok: true, count });
-});
+  db.prepare("DELETE FROM chat_bans WHERE until < ?").run(Date.now());
+}
 
 server.listen(PORT, () => {
   console.log(`[SEJBOSEJBO.TV] Live Streaming Server running at http://localhost:${PORT}`);
+  recoverRecordings().catch((err) => console.error("[vod]", err));
+  housekeeping();
+  setInterval(housekeeping, 3600000).unref();
 });
+
+// Finish recordings before exiting, for example during an update
+let stopping = false;
+async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  console.log("[SEJBOSEJBO.TV] Stopping, saving recordings...");
+  server.close();
+  for (const ws of wss.clients) ws.terminate();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await Promise.allSettled(finishing);
+  db.close();
+  process.exit(0);
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
