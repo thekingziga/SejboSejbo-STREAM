@@ -4,6 +4,7 @@
 
 ### New
 - Several qualities for every stream and saved video, with automatic switching and a quality menu
+- Choose in the studio which qualities each channel makes
 - Graphics card encoding for NVIDIA, Intel and AMD, found automatically
 - OBS streams are recorded and can be clipped; viewers can rewind live streams
 - Installation without Docker on Linux and Windows

@@ -374,6 +374,20 @@ test("playlists, history, notifications, replies and reports", async () => {
   assert.equal((await request("/admin/report", { cookie: one, form: { id: 1 } })).status, 403);
 });
 
+test("the streamer chooses the video qualities", async () => {
+  const save = (fields) => request("/studio/update", { method: "POST", cookie: admin, body: new URLSearchParams([["slug", "klet_fm"], ["title", "t"], ...fields]) });
+  const ticked = async () => [...(await (await request("/studio?channel=klet_fm", { cookie: admin })).text()).matchAll(/name="(?:quality_auto|qualities)" value="(\d+)" checked/g)].map((m) => m[1]);
+  assert.deepEqual(await ticked(), ["1"]);
+  await save([["quality_form", 1], ["qualities", 1080], ["qualities", 1440], ["qualities", 9999]]);
+  assert.deepEqual(await ticked(), ["1440", "1080"]);
+  await save([]);
+  assert.deepEqual(await ticked(), ["1440", "1080"], "other forms leave the choice alone");
+  await save([["quality_form", 1]]);
+  assert.deepEqual(await ticked(), []);
+  await save([["quality_form", 1], ["quality_auto", 1], ["qualities", 480]]);
+  assert.deepEqual(await ticked(), ["1"]);
+});
+
 test("schedule, pictures and raids", async () => {
   await request("/studio/schedule", { cookie: admin, form: { slug: "klet_fm", title: "Big show", starts_at: new Date(Date.now() + 864e5).toISOString() } });
   await request("/studio/schedule", { cookie: admin, form: { slug: "klet_fm", title: "Nonsense", starts_at: "yesterday" } });

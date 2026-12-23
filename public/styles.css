@@ -1258,6 +1258,9 @@ body.theater-mode nav.main-nav { display: none; }
 .admin-row button { white-space: nowrap; }
 
 /* --- QUALITY MENU, SOCIAL PAGES --- */
+.quality-choice { min-width: 0; margin: 0; padding: 10px 12px; border: 3px solid var(--line); }
+.quality-choice legend { padding: 0 6px; font-weight: 900; }
+.quality-choice:has([name="quality_auto"]:checked) [name="qualities"] { opacity: 0.35; }
 .player-quality {
   position: absolute; top: 12px; right: 12px; z-index: 23; width: auto; max-width: 60%; padding: 4px 8px;
   font-size: 13px; font-weight: 900; background: rgba(0, 0, 0, 0.8); color: #fff; border: 2px solid #fff;

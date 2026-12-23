@@ -19,7 +19,7 @@ const {
   deleteOldRecordings, deleteVideo, finishing, getLive, getThumb, publicUrl, recoverRecordings, saveLiveClip, stopAllRelayStreams
 } = require("./lib/broadcast");
 const bandwidth = require("./lib/bandwidth");
-const { defaultHeights, getEncoder } = require("./lib/encoder");
+const { LADDER, defaultHeights, getEncoder } = require("./lib/encoder");
 const { pauseVideoWork, videoFiles, waitingVideos, workOnVideos } = require("./lib/media");
 const { masterPlaylist, runs } = require("./lib/transcode");
 const {
@@ -892,6 +892,11 @@ app.get("/studio", (req, res) => {
             <label><b>${L("Pinned chat message", "Pripeto sporočilo")}</b><input type="text" name="pinned_message" maxlength="200" value="${escapeHtml(channel.pinned_message)}"></label>
             <label><b>${L("Chat slow mode", "Počasni klepet")}</b><select name="slow_mode_sec">${[0, 3, 5, 10, 30, 60, 120].map((s) => `<option value="${s}" ${s === channel.slow_mode_sec ? "selected" : ""}>${s ? `${s} s` : L("Off", "Izklopljen")}</option>`).join("")}</select></label>
             ${user.role === "admin" ? `<label><b>${t.hlsUrlLabel}</b><input type="url" name="hls_url" maxlength="300" value="${escapeHtml(channel.hls_url)}" placeholder="https://example.com/live.m3u8"><small>${L("Shows this channel as always live. Leave empty for OBS and studio streams.", "Kanal bo vedno prikazan v živo. Za OBS in studio pusti prazno.")}</small></label>` : ""}
+            ${user.role === "admin" ? `<fieldset class="quality-choice"><legend>🎬 ${L("Video qualities", "Kakovosti videa")}</legend>
+              <input type="hidden" name="quality_form" value="1">
+              <label class="check"><input type="checkbox" name="quality_auto" value="1" ${channel.qualities ? "" : "checked"}> ${L("Automatic (what this server can handle)", "Samodejno (kar zmore ta strežnik)")}</label>
+              <div class="filter-row">${Object.keys(LADDER).reverse().map((h) => `<label class="check"><input type="checkbox" name="qualities" value="${h}" ${channel.qualities.split(",").includes(h) ? "checked" : ""}> ${h}p</label>`).join("")}</div>
+              <small>${L("Untick Automatic to choose yourself. Your original stream is always there; tick nothing to send only that. Counts from the next stream. Each version needs a graphics card or a fast processor.", "Za lastno izbiro odznači Samodejno. Tvoj izvirni stream je vedno na voljo; če ne izbereš ničesar, se pošilja le ta. Velja od naslednjega streama. Vsaka različica potrebuje grafično kartico ali hiter procesor.")}</small></fieldset>` : ""}
             <button type="submit" class="btn-pink">💾 ${L("SAVE", "SHRANI")}</button>
           </form>
         </div>
@@ -949,6 +954,10 @@ app.post("/studio/update", ownChannel, (req, res) => {
   const hls = text(body.hls_url, 300);
   const hlsUrl = getUser(req).role !== "admin" ? channel.hls_url : /^https?:\/\//i.test(hls) ? hls : "";
   const title = text(body.title, 140) || channel.title;
+  if (getUser(req).role === "admin" && body.quality_form) {
+    const chosen = Object.keys(LADDER).reverse().filter((h) => [body.qualities].flat().includes(h)).join(",") || "none";
+    db.prepare("UPDATE channels SET qualities = ? WHERE slug = ?").run(body.quality_auto ? "" : chosen, channel.slug);
+  }
   const pinned = text(body.pinned_message, 200);
   const tags = text(body.tags, 120).split(",").map((s) => s.trim()).filter(Boolean).slice(0, 6);
   db.prepare(`UPDATE channels SET title = ?, category = ?, tags = ?, bio = ?, pinned_message = ?, slow_mode_sec = ?, hls_url = ?, started_at = ? WHERE slug = ?`)

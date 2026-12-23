@@ -74,7 +74,7 @@ Making them takes a graphics card or a fast processor. The site tests what works
 
 **In a virtual machine** the graphics chip must be passed through to the VM first; `ls /dev/dri` then shows `renderD128`.
 
-To choose yourself, set `QUALITIES`, for example `720,480`. If the machine cannot keep up during a stream, the highest version is dropped.
+To choose yourself, open the studio as admin and tick the versions you want under **Video qualities**, for example only 1080p. Your original stream is always available. `QUALITIES` in `.env` sets what "Automatic" means, for example `720,480`. If the machine cannot keep up during a stream, the highest version is dropped.
 
 **OBS settings for 2K:** 2560x1440, 60 fps, 16000 kbit/s, H.264, keyframe interval 2 s, B-frames 0 to 2.
 
