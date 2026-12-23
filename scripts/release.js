@@ -25,6 +25,13 @@ function getGithubToken() {
   return line.replace("password=", "").trim();
 }
 
+// The section of CHANGELOG.md that belongs to this version
+function changelogFor(version) {
+  const text = fs.readFileSync(path.join(__dirname, "..", "CHANGELOG.md"), "utf8").replace(/\r\n/g, "\n");
+  const section = text.split(/^## /m).find((part) => part.startsWith(`${version}\n`));
+  return section ? section.slice(version.length).trim() : "";
+}
+
 async function publishRelease(version, ref = "HEAD", notes = "") {
   const cleanVer = String(version).replace(/^v/, "");
   const tag = `v${cleanVer}`;
@@ -49,6 +56,8 @@ async function publishRelease(version, ref = "HEAD", notes = "") {
 
   const releaseBody = notes || [
     `## SEJBOSEJBO.TV — Release ${tag}`,
+    "",
+    changelogFor(cleanVer),
     "",
     `- **Docker Hub Image**: \`${DOCKER_REPO}:${cleanVer}\` (and \`${DOCKER_REPO}:latest\`)`,
     `- **Source Code**: Attached below as \`sejbosejbo-stream-${tag}-source.tar.gz\` and \`sejbosejbo-stream-${tag}-source.zip\` (as well as GitHub's automatic source archives).`,
