@@ -5,18 +5,23 @@ services:
     # build: .
     container_name: sejbosejbo-live
     restart: unless-stopped
+    # Gives running recordings time to be saved during an update
+    stop_grace_period: 2m
     ports:
       - "${HOST_PORT:-3030}:3030"
     env_file:
       - .env
+    environment:
+      PORT: 3030
+      # Internal addresses of the OBS relay below
+      RELAY_API_URL: http://rtmp-hls-relay:9997
+      RELAY_HLS_URL: http://rtmp-hls-relay:8888
     volumes:
       - app_data:/app/data
       - uploads_data:/app/uploads
 
-  # Optional RTMP/HLS ingest relay for OBS Studio / Streamlabs:
-  # OBS Server:     rtmp://localhost:1935/live
-  # OBS Stream Key: copy it from /studio (looks like <channel>?key=<secret>)
-  # Channel HLS URL in /studio: http://localhost:8888/live/<channel>/index.m3u8
+  # Receives OBS streams (RTMP). Viewers get the video through the site itself, so only 1935 is public.
+  # Do not publish ports 8888 and 9997: the relay trusts everyone who can reach its API.
   rtmp-hls-relay:
     image: bluenviron/mediamtx:latest
     container_name: sejbosejbo-rtmp
@@ -27,10 +32,31 @@ services:
       # The site checks the stream key, so strangers cannot publish to your channels
       MTX_AUTHMETHOD: http
       MTX_AUTHHTTPADDRESS: http://stream:3030/api/v1/ingest/auth
+      MTX_API: "yes"
+      MTX_APIADDRESS: ":9997"
+      MTX_HLSALWAYSREMUX: "yes"
+      MTX_HLSVARIANT: fmp4
     ports:
       - "1935:1935"
-      - "8888:8888"
+
+  # HTTPS with automatic certificates. Set DOMAIN in .env, point its DNS here, open ports 80 and 443, then run:
+  #   docker compose --profile https up -d
+  https:
+    image: caddy:2
+    container_name: sejbosejbo-https
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - stream
+    command: caddy reverse-proxy --from ${DOMAIN:-localhost} --to stream:3030
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy_data:/data
 
 volumes:
   app_data:
   uploads_data:
+  caddy_data:

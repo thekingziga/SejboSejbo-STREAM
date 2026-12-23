@@ -2,35 +2,36 @@
 // SEJBOSEJBO.TV — Client Runtime (Theme, Music, Live WebSocket, Synth, Studio)
 // ============================================================================
 
-const DEVICE_ID_KEY = "sejbosejbo_device_id";
 const NICK_KEY = "sejbosejbo_nick";
 const COLOR_KEY = "sejbosejbo_color";
-const CAPS_KEY = "sejbosejbo_caps";
 
-function getDeviceId() {
-  let id = localStorage.getItem(DEVICE_ID_KEY);
-  if (!id) {
-    id = (crypto.randomUUID ? crypto.randomUUID() : "dev_" + Math.random().toString(36).slice(2));
-    localStorage.setItem(DEVICE_ID_KEY, id);
+function showCaps(caps) {
+  if (typeof caps !== "number") return;
+  document.querySelectorAll("[data-caps-balance]").forEach((el) => { el.textContent = caps.toLocaleString("en-US"); });
+}
+
+async function postJson(url, body = {}) {
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (res.status === 401) {
+    location.assign(`/login?next=${encodeURIComponent(location.pathname + location.search)}`);
+    throw new Error("login");
   }
-  return id;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error ${res.status}`);
+  return data;
 }
 
-function getCapsBalance() {
-  const val = parseInt(localStorage.getItem(CAPS_KEY) || "150", 10);
-  return Number.isNaN(val) ? 150 : val;
+function toast(text, url = "") {
+  const el = document.createElement(url ? "a" : "div");
+  el.className = "toast";
+  el.textContent = text;
+  el.setAttribute("role", "status");
+  if (url) el.href = url;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 7000);
 }
 
-function setCapsBalance(val) {
-  const next = Math.max(0, Math.floor(val));
-  localStorage.setItem(CAPS_KEY, String(next));
-  document.querySelectorAll("[data-caps-balance]").forEach((el) => {
-    el.textContent = next.toLocaleString("en-US");
-  });
-  return next;
-}
-
-setCapsBalance(getCapsBalance());
+const reportError = (err) => { if (err.message !== "login") toast(err.message); };
 
 // --- Theme Toggle (identical to sejbosejbo.fyi) -----------------------------
 (() => {
@@ -191,8 +192,20 @@ function attachSynthCanvas(canvas) {
     if (msg) lastOverlayMsg = msg;
   };
 
+  const isStudio = canvas.hasAttribute("data-studio-canvas");
+  let visible = true;
+  if (!isStudio) new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; }).observe(canvas);
+
+  function loop() {
+    if (isStudio || (visible && !canvas.hidden)) draw();
+    requestAnimationFrame(loop);
+  }
+
+  // The studio calls this itself while its tab is in the background
+  canvas._draw = draw;
+
   function draw() {
-    const w = canvas.width = canvas.clientWidth ? Math.min(960, Math.max(480, canvas.clientWidth)) : 640;
+    const w = canvas.width = isStudio ? 1280 : canvas.clientWidth ? Math.min(960, Math.max(480, canvas.clientWidth)) : 640;
     const h = canvas.height = Math.round(w * 9 / 16);
     t += 0.03;
 
@@ -400,602 +413,324 @@ function attachSynthCanvas(canvas) {
     ctx.font = `900 ${Math.max(12, Math.round(w * 0.021))}px "Comic Sans MS", "Comic Neue", sans-serif`;
     ctx.textAlign = "left";
     ctx.fillText(`⚡ ${lastOverlayMsg} — ${titleText}`.slice(0, 78), 12, h - 11);
-
-    requestAnimationFrame(draw);
   }
 
-  requestAnimationFrame(draw);
+  requestAnimationFrame(loop);
 }
 
 document.querySelectorAll("[data-synth-canvas]").forEach(attachSynthCanvas);
 
-// --- Live Stream Workspace (WebSocket, Chat, Polls, Sejbometer, Alerts) -----
+// --- Live pages: player, chat, meter, alerts --------------------------------
 (() => {
-  const workspace = document.querySelector("[data-stream-workspace]");
-  if (!workspace) return;
+  const players = [...document.querySelectorAll("[data-live-player]")];
+  const chat = document.querySelector("[data-chat]");
+  const isStreamPage = Boolean(document.querySelector(".stream-workspace"));
 
-  const channelSlug = workspace.dataset.channelSlug || "sejbosejbo";
-  const hlsUrl = workspace.dataset.hlsUrl || "";
-  const mainCanvas = workspace.querySelector("[data-main-stream-canvas]");
-  const liveImg = workspace.querySelector("[data-live-broadcaster-img]");
-  const hlsVideo = workspace.querySelector("[data-hls-video]");
-  const viewerCountEls = document.querySelectorAll(`[data-viewer-count="${channelSlug}"], [data-main-viewers]`);
-  const meterFill = workspace.querySelector("[data-meter-fill]");
-  const meterLabel = workspace.querySelector("[data-meter-label]");
-  const upSpan = workspace.querySelector("[data-sejbo-up]");
-  const downSpan = workspace.querySelector("[data-sejbo-down]");
-  const alertOverlay = workspace.querySelector("[data-alert-overlay]");
-  const emojiLayer = workspace.querySelector("[data-emoji-layer]");
-  const chatList = workspace.querySelector("[data-chat-messages]");
-  const chatForm = workspace.querySelector("[data-chat-form]");
-  const chatInput = workspace.querySelector("[data-chat-input]");
-  const nickInput = workspace.querySelector("[data-chat-nick]");
-  const pinnedBanner = workspace.querySelector("[data-pinned-banner]");
+  if (!isStreamPage) {
+    for (const root of players) new LivePlayer(root, new LiveSocket(root.dataset.channelSlug, { watch: true, media: canPlayStudio }));
+  }
+  if (!chat) return;
 
-  // Restore saved nickname & color
+  const slug = chat.dataset.channelSlug;
+  const socket = new LiveSocket(slug, { watch: isStreamPage, media: isStreamPage && canPlayStudio });
+  const player = isStreamPage ? new LivePlayer(players[0], socket) : null;
+  const page = document;
+  const $ = (name) => page.querySelector(`[data-${name}]`);
+
+  // --- Chat ---
+  const list = $("chat-messages");
+  const form = $("chat-form");
+  const input = $("chat-input");
+  const nick = $("chat-nick");
+  const canModerate = chat.hasAttribute("data-moderator");
+
   const PALETTE = ["#ff66cc", "#5fe3f0", "#ffe03d", "#c4f24a", "#ff7a2f"];
-  let userColor = localStorage.getItem(COLOR_KEY);
-  if (!userColor) {
-    userColor = PALETTE[Math.floor(Math.random() * PALETTE.length)];
-    localStorage.setItem(COLOR_KEY, userColor);
+  let color = localStorage.getItem(COLOR_KEY);
+  if (!color) {
+    color = PALETTE[Math.floor(Math.random() * PALETTE.length)];
+    localStorage.setItem(COLOR_KEY, color);
   }
-  if (nickInput) {
-    nickInput.value = localStorage.getItem(NICK_KEY) || `Sejbo_${Math.floor(100 + Math.random() * 899)}`;
-    nickInput.addEventListener("change", () => {
-      localStorage.setItem(NICK_KEY, nickInput.value.trim() || "AnonSejbo");
+  if (nick) {
+    nick.value = localStorage.getItem(NICK_KEY) || `Sejbo_${Math.floor(100 + Math.random() * 899)}`;
+    nick.addEventListener("change", () => localStorage.setItem(NICK_KEY, nick.value.trim()));
+  }
+
+  function addModTools(row) {
+    if (!canModerate || !row.dataset.messageId) return;
+    const tools = document.createElement("span");
+    tools.className = "mod-tools";
+    for (const [icon, label, payload] of [
+      ["✕", chat.dataset.labelDelete, { type: "mod_delete" }],
+      ["🔇", chat.dataset.labelTimeout, { type: "mod_ban", minutes: 10 }],
+      ["⛔", chat.dataset.labelBan, { type: "mod_ban", minutes: 60 * 24 * 3650 }]
+    ]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = icon;
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.addEventListener("click", () => socket.send({ ...payload, id: Number(row.dataset.messageId) }));
+      tools.appendChild(button);
+    }
+    row.appendChild(tools);
+  }
+
+  function appendMessage(m) {
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    const row = document.createElement("div");
+    row.className = `chat-msg${m.is_alert ? " alert-msg" : ""}`;
+    if (m.id) row.dataset.messageId = m.id;
+    const badge = m.badge ? `<span class="chat-badge ${escapeHtmlClient(m.badge)}">${escapeHtmlClient(m.badge)}</span> ` : "";
+    row.innerHTML = `${badge}<span class="chat-author" style="color:${escapeHtmlClient(m.color)}">${escapeHtmlClient(m.author)}:</span> <span>${renderMessageBody(m.body)}</span>`;
+    addModTools(row);
+    list.appendChild(row);
+    while (list.children.length > 150) list.firstElementChild.remove();
+    if (atBottom) list.scrollTop = list.scrollHeight; // do not pull away someone reading back
+  }
+
+  list.querySelectorAll("[data-raw-body]").forEach((el) => { el.innerHTML = renderMessageBody(el.dataset.rawBody); });
+  list.querySelectorAll("[data-message-id]").forEach(addModTools);
+  list.scrollTop = list.scrollHeight;
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const body = input.value.trim();
+    if (!body) return;
+    if (nick) localStorage.setItem(NICK_KEY, nick.value.trim());
+    if (socket.send({ type: "chat", author: nick?.value, color, body })) input.value = "";
+  });
+
+  page.querySelectorAll("[data-insert-emote]").forEach((button) => button.addEventListener("click", () => {
+    input.value = `${input.value} ${button.dataset.insertEmote} `.trimStart();
+    input.focus();
+  }));
+
+  const drawers = { emotes: $("emotes-drawer"), rewards: $("rewards-drawer") };
+  for (const name of Object.keys(drawers)) {
+    $(`toggle-${name}`).addEventListener("click", () => {
+      for (const [key, drawer] of Object.entries(drawers)) drawer.hidden = key !== name || !drawer.hidden;
     });
   }
+  page.querySelectorAll("[data-redeem-reward]").forEach((button) => {
+    button.addEventListener("click", () => socket.send({ type: "redeem", reward: button.dataset.redeemReward }));
+  });
 
-  // Render initial chat messages
-  if (chatList) {
-    chatList.querySelectorAll("[data-raw-body]").forEach((el) => {
-      el.innerHTML = renderMessageBody(el.dataset.rawBody);
-    });
-    chatList.scrollTop = chatList.scrollHeight;
-  }
-
-  // Browsers block autoplay with sound until the viewer interacts, so fall back to muted
-  function playHls() {
-    if (hlsVideo.hidden) return;
-    hlsVideo.play().catch((err) => {
-      if (err.name !== "NotAllowedError") return;
-      hlsVideo.muted = true;
-      hlsVideo.play().catch(() => {});
-    });
-  }
-
-  // Optional HLS playback (Owncast / OBS RTMP-to-HLS stream)
-  if (hlsUrl && hlsVideo) {
-    hlsVideo.hidden = false;
-    if (mainCanvas) mainCanvas.hidden = true;
-    hlsVideo.addEventListener("loadedmetadata", playHls, { once: true });
-    if (hlsVideo.canPlayType("application/vnd.apple.mpegurl")) {
-      hlsVideo.src = hlsUrl;
-    } else {
-      // Load hls.js only when this browser needs it, and wait until it is ready
-      const script = document.createElement("script");
-      script.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
-      script.onload = () => {
-        if (!window.Hls?.isSupported()) return;
-        const hls = new window.Hls();
-        hls.loadSource(hlsUrl);
-        hls.attachMedia(hlsVideo);
-      };
-      document.head.appendChild(script);
+  // --- Poll ---
+  const pollBox = $("poll");
+  function showPoll(poll) {
+    pollBox.hidden = !poll;
+    if (!poll) return;
+    pollBox.dataset.pollId = poll.id;
+    $("poll-question").textContent = poll.question;
+    for (const o of ["a", "b"]) {
+      $(`poll-option-${o}`).textContent = poll[`option_${o}`];
+      $(`poll-votes-${o}`).textContent = poll[`votes_${o}`];
     }
   }
+  page.querySelectorAll("[data-poll-vote]").forEach((button) => button.addEventListener("click", () => {
+    postJson(`/api/v1/polls/${pollBox.dataset.pollId}/vote`, { option: button.dataset.pollVote })
+      .then((data) => showPoll(data.poll)).catch(reportError);
+  }));
 
-  // Browser studio broadcast: takes over the player, then hands it back when it ends
-  let liveFrameTimer = null;
-  function showLiveFrame(frame) {
-    if (!liveImg) return;
-    liveImg.src = frame;
-    if (liveImg.hidden) {
-      liveImg.hidden = false;
-      if (mainCanvas) mainCanvas.hidden = true;
-      if (hlsVideo) {
-        hlsVideo.pause();
-        hlsVideo.hidden = true;
-      }
-    }
-    // Covers a broadcaster that vanished without closing its connection
-    clearTimeout(liveFrameTimer);
-    liveFrameTimer = setTimeout(endLiveFrame, 10000);
-  }
+  // --- Meter, alerts, reactions ---
+  const alertBox = $("alert-overlay");
+  const emojiLayer = $("emoji-layer");
+  let lastMeter = null;
 
-  function endLiveFrame() {
-    clearTimeout(liveFrameTimer);
-    if (!liveImg || liveImg.hidden) return;
-    liveImg.hidden = true;
-    liveImg.removeAttribute("src");
-    if (hlsUrl && hlsVideo) {
-      hlsVideo.hidden = false;
-      playHls();
-    } else if (mainCanvas) {
-      mainCanvas.hidden = false;
-    }
-  }
-
-  function spawnFloatingEmoji(emoji, xPct = 50) {
+  function floatEmoji(emoji, x) {
     if (!emojiLayer) return;
     const span = document.createElement("span");
     span.className = "floating-emoji";
     span.textContent = emoji;
-    span.style.left = `${xPct}%`;
+    span.style.left = `${x}%`;
     emojiLayer.appendChild(span);
     setTimeout(() => span.remove(), 2300);
   }
 
-  function showStreamAlert(text, reward = "siren") {
+  function showAlert(text, reward) {
+    if (!alertBox) return;
     playChaosSfx(reward);
-    if (mainCanvas && mainCanvas._triggerGlitch) {
-      mainCanvas._triggerGlitch(text);
-    }
+    player?.canvas._triggerGlitch?.(text);
     document.body.classList.remove("screen-shake");
     void document.body.offsetWidth;
     document.body.classList.add("screen-shake");
-
-    if (alertOverlay) {
-      alertOverlay.textContent = text;
-      alertOverlay.hidden = false;
-      clearTimeout(alertOverlay._hideTimer);
-      alertOverlay._hideTimer = setTimeout(() => {
-        alertOverlay.hidden = true;
-      }, 4200);
-    }
-
+    alertBox.textContent = text;
+    alertBox.hidden = false;
+    clearTimeout(alertBox._timer);
+    alertBox._timer = setTimeout(() => { alertBox.hidden = true; }, 4200);
     if (reward === "confetti" || reward === "siren") {
       const icons = ["🎭", "🧢", "⚡", "🔥", "💦", "🧠"];
-      for (let i = 0; i < 16; i++) {
-        setTimeout(() => {
-          spawnFloatingEmoji(icons[i % icons.length], 10 + Math.random() * 80);
-        }, i * 90);
-      }
+      for (let i = 0; i < 16; i += 1) setTimeout(() => floatEmoji(icons[i % icons.length], 10 + Math.random() * 80), i * 90);
     }
   }
 
-  function updateMeterUI(pct, up, down) {
-    if (meterFill) {
-      meterFill.style.width = `${pct}%`;
-      meterFill.classList.toggle("maxed", pct >= 95);
+  function showMeter({ sejbometer, sejboUp, sejboDown }) {
+    const fill = $("meter-fill");
+    if (!fill) return;
+    fill.style.width = `${sejbometer}%`;
+    fill.classList.toggle("maxed", sejbometer >= 95);
+    $("meter-label").textContent = sejbometer >= 95 ? `${sejbometer}% — MAXIMUM SEJBOSEJBO!!` : `${sejbometer}% SEJBOSEJBO`;
+    $("sejbo-up").textContent = sejboUp;
+    $("sejbo-down").textContent = sejboDown;
+    // Only when the line is crossed, not on every vote above it
+    if (lastMeter !== null && lastMeter < 95 && sejbometer >= 95) showAlert("🚨 MAXIMUM SEJBOSEJBO ACHIEVED! 🚨", "siren");
+    lastMeter = sejbometer;
+  }
+
+  page.querySelectorAll("[data-sejbo-vote]").forEach((button) => button.addEventListener("click", () => {
+    postJson(`/api/v1/channels/${slug}/vote`, { direction: button.dataset.sejboVote }).then(showMeter).catch(reportError);
+  }));
+  page.querySelectorAll("[data-send-reaction]").forEach((button) => {
+    button.addEventListener("click", () => socket.send({ type: "reaction", emoji: button.dataset.sendReaction }));
+  });
+
+  socket.on((msg) => {
+    if (msg.type === "init") {
+      showMeter(msg);
+      showPoll(msg.poll);
     }
-    if (meterLabel) {
-      meterLabel.textContent = pct >= 95 ? `${pct}% — MAXIMUM SEJBOSEJBO!!` : `${pct}% SEJBOSEJBO`;
+    if (msg.type === "init" || msg.type === "viewers") {
+      page.querySelectorAll("[data-main-viewers]").forEach((el) => { el.textContent = msg.viewers; });
+    } else if (msg.type === "chat") {
+      appendMessage(msg.message);
+      player?.canvas._triggerGlitch?.(`${msg.message.author}: ${msg.message.body}`);
+    } else if (msg.type === "chat_delete") {
+      for (const id of msg.ids) list.querySelector(`[data-message-id="${id}"]`)?.remove();
+    } else if (msg.type === "chat_clear") {
+      list.textContent = "";
+    } else if (msg.type === "system") {
+      appendMessage({ author: "SYSTEM", color: "#ff7a2f", body: msg.text });
+    } else if (msg.type === "meter") {
+      showMeter(msg);
+    } else if (msg.type === "poll") {
+      showPoll(msg.poll);
+    } else if (msg.type === "reaction") {
+      floatEmoji(msg.emoji, msg.x);
+    } else if (msg.type === "alert") {
+      appendMessage(msg.message);
+      showAlert(msg.text, msg.reward);
+    } else if (msg.type === "caps") {
+      showCaps(msg.caps);
+    } else if (msg.type === "channel_update") {
+      const title = $("channel-title");
+      if (title) title.textContent = msg.title;
+      $("pinned-text").textContent = msg.pinned;
+      $("pinned-banner").hidden = !msg.pinned;
+    } else if (msg.type === "notify") {
+      toast(msg.text, msg.url);
     }
-    if (upSpan && typeof up === "number") upSpan.textContent = up;
-    if (downSpan && typeof down === "number") downSpan.textContent = down;
-  }
-
-  function appendChatMessage(m) {
-    if (!chatList) return;
-    const div = document.createElement("div");
-    div.className = "chat-msg" + (m.is_alert ? " alert-msg" : "");
-    const badgeHtml = m.badge
-      ? `<span class="chat-badge ${escapeHtmlClient(m.badge)}">${escapeHtmlClient(m.badge)}</span>`
-      : "";
-    div.innerHTML = `${badgeHtml}<span class="chat-author" style="color:${escapeHtmlClient(m.color || "#ff66cc")}">${escapeHtmlClient(m.author)}:</span> <span>${renderMessageBody(m.body)}</span>`;
-    chatList.appendChild(div);
-    while (chatList.children.length > 150) {
-      chatList.removeChild(chatList.firstChild);
-    }
-    chatList.scrollTop = chatList.scrollHeight;
-  }
-
-  // Connect WebSocket
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  let ws;
-  function connectWs() {
-    ws = new WebSocket(`${proto}//${location.host}/ws?channel=${encodeURIComponent(channelSlug)}`);
-
-    ws.addEventListener("message", (ev) => {
-      let data;
-      try { data = JSON.parse(ev.data); } catch { return; }
-
-      if (data.type === "init") {
-        viewerCountEls.forEach((el) => { el.textContent = data.viewers; });
-        updateMeterUI(data.sejbometer, data.sejboUp, data.sejboDown);
-        if (data.liveFrame) showLiveFrame(data.liveFrame);
-      } else if (data.type === "viewers") {
-        viewerCountEls.forEach((el) => { el.textContent = data.viewers; });
-      } else if (data.type === "chat" && data.message) {
-        appendChatMessage(data.message);
-        if (mainCanvas && mainCanvas._triggerGlitch) {
-          mainCanvas._triggerGlitch(`${data.message.author}: ${data.message.body}`);
-        }
-      } else if (data.type === "system") {
-        appendChatMessage({ author: "SYSTEM", color: "#ff7a2f", body: data.text });
-      } else if (data.type === "meter") {
-        updateMeterUI(data.sejbometer, data.sejboUp, data.sejboDown);
-        if (data.sejbometer >= 95) {
-          showStreamAlert("🚨 100% MAXIMUM SEJBOSEJBO ACHIEVED! 🚨", "siren");
-        }
-      } else if (data.type === "reaction") {
-        spawnFloatingEmoji(data.emoji, data.x || 50);
-      } else if (data.type === "alert") {
-        if (data.message) appendChatMessage(data.message);
-        showStreamAlert(data.text, data.reward);
-      } else if (data.type === "live_frame") {
-        showLiveFrame(data.frame);
-      } else if (data.type === "live_end") {
-        endLiveFrame();
-      } else if (data.type === "poll_update" && data.poll) {
-        const aSpan = workspace.querySelector("[data-poll-votes-a]");
-        const bSpan = workspace.querySelector("[data-poll-votes-b]");
-        if (aSpan) aSpan.textContent = data.poll.votes_a;
-        if (bSpan) bSpan.textContent = data.poll.votes_b;
-      }
-    });
-
-    ws.addEventListener("close", () => {
-      setTimeout(connectWs, 2500);
-    });
-  }
-  connectWs();
-
-  // Earn +5 Bottle Caps every 15 seconds watching live!
-  setInterval(() => {
-    setCapsBalance(getCapsBalance() + 5);
-  }, 15000);
-
-  // Send Chat Message
-  if (chatForm && chatInput) {
-    chatForm.addEventListener("submit", (e) => {
-      e.preventDefault();
-      const body = chatInput.value.trim();
-      if (!body) return;
-      const author = (nickInput?.value || "AnonSejbo").trim();
-      localStorage.setItem(NICK_KEY, author);
-
-      if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({
-          type: "chat",
-          author,
-          color: userColor,
-          badge: "CERTIFIED",
-          body,
-          deviceId: getDeviceId()
-        }));
-      }
-      chatInput.value = "";
-    });
-  }
-
-  // Emote Picker Insertion
-  workspace.querySelectorAll("[data-insert-emote]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!chatInput) return;
-      chatInput.value = `${chatInput.value} ${btn.dataset.insertEmote} `.replace(/^\s+/, "");
-      chatInput.focus();
-    });
   });
 
-  // Toggle Emotes / Rewards Drawers
-  const emotesDrawer = workspace.querySelector("[data-emotes-drawer]");
-  const rewardsDrawer = workspace.querySelector("[data-rewards-drawer]");
-  workspace.querySelector("[data-toggle-emotes]")?.addEventListener("click", () => {
-    if (!emotesDrawer) return;
-    emotesDrawer.hidden = !emotesDrawer.hidden;
-    if (rewardsDrawer) rewardsDrawer.hidden = true;
-  });
-  workspace.querySelector("[data-toggle-rewards]")?.addEventListener("click", () => {
-    if (!rewardsDrawer) return;
-    rewardsDrawer.hidden = !rewardsDrawer.hidden;
-    if (emotesDrawer) emotesDrawer.hidden = true;
-  });
+  if (!player) return;
 
-  // Spend Bottle Caps on Chaos Rewards
-  workspace.querySelectorAll("[data-redeem-reward]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const cost = parseInt(btn.dataset.cost || "25", 10);
-      const reward = btn.dataset.redeemReward;
-      const current = getCapsBalance();
-      if (current < cost) {
-        alert(`Not enough Bottle Caps! You need ${cost} 🧢 (you get +5 🧢 every 15s watching).`);
-        return;
-      }
-      setCapsBalance(current - cost);
-      const author = (nickInput?.value || "AnonSejbo").trim();
-      if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: "redeem", reward, author }));
-      }
-    });
+  // --- Player buttons ---
+  const clipButton = $("clip-stream-btn");
+  const goLive = $("go-live");
+  player.onLiveChange = (live) => { clipButton.disabled = !live; };
+  goLive.addEventListener("click", () => {
+    player.jumpToLive();
+    player.video.play().catch(() => {});
   });
+  setInterval(() => { goLive.hidden = player.delay() < 15; }, 1000);
 
-  // Live Emoji Reactions
-  workspace.querySelectorAll("[data-send-reaction]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const emoji = btn.dataset.sendReaction;
-      if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: "reaction", emoji }));
-      } else {
-        spawnFloatingEmoji(emoji, 40 + Math.random() * 20);
-      }
-    });
-  });
-
-  // Vote on Live Sejbometer (▲ SEJ BO / ▼ SEJ NE BO)
-  workspace.querySelectorAll("[data-sejbo-vote]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const dir = btn.dataset.sejboVote; // "up" or "down"
-      try {
-        const res = await fetch(`/api/v1/channels/${encodeURIComponent(channelSlug)}/vote`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ direction: dir })
-        });
-        const data = await res.json();
-        if (res.ok) {
-          updateMeterUI(data.sejbometer, data.sejboUp, data.sejboDown);
-          setCapsBalance(getCapsBalance() + 2);
-        }
-      } catch {}
-    });
-  });
-
-  // Vote on Live Poll / Prediction
-  workspace.querySelectorAll("[data-poll-vote]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const pollId = btn.dataset.pollId;
-      const option = btn.dataset.pollVote; // "a" or "b"
-      try {
-        const res = await fetch(`/api/v1/polls/${pollId}/vote`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ option })
-        });
-        const data = await res.json();
-        if (res.ok && data.poll) {
-          const aSpan = workspace.querySelector("[data-poll-votes-a]");
-          const bSpan = workspace.querySelector("[data-poll-votes-b]");
-          if (aSpan) aSpan.textContent = data.poll.votes_a;
-          if (bSpan) bSpan.textContent = data.poll.votes_b;
-        }
-      } catch {}
-    });
-  });
-
-  // Theater Mode, Fullscreen, Mute, Clip That Sejbo
-  const toggleTheater = () => {
-    document.body.classList.toggle("theater-mode");
-  };
-  workspace.querySelector("[data-theater-btn]")?.addEventListener("click", toggleTheater);
-
-  const playerFrame = workspace.querySelector("[data-player-frame]");
-  workspace.querySelector("[data-fullscreen-btn]")?.addEventListener("click", () => {
-    if (!playerFrame) return;
-    if (document.fullscreenElement) document.exitFullscreen();
-    else playerFrame.requestFullscreen?.();
-  });
-
-  const sfxBtn = workspace.querySelector("[data-sfx-mute-btn]");
-  sfxBtn?.addEventListener("click", () => {
+  const sfx = $("sfx-mute-btn");
+  sfx.addEventListener("click", () => {
     sfxMuted = !sfxMuted;
-    sfxBtn.textContent = sfxMuted ? "🔇 SFX OFF" : "🔊 SFX ON";
+    sfx.textContent = sfxMuted ? sfx.dataset.off : sfx.dataset.on;
   });
 
-  // Keyboard shortcuts (T for theater, F for fullscreen)
-  document.addEventListener("keydown", (e) => {
-    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
-    if (e.key.toLowerCase() === "t") toggleTheater();
-    if (e.key.toLowerCase() === "f" && playerFrame) {
-      if (document.fullscreenElement) document.exitFullscreen();
-      else playerFrame.requestFullscreen?.();
-    }
+  const toggleTheater = () => document.body.classList.toggle("theater-mode");
+  const toggleFullscreen = () => (document.fullscreenElement ? document.exitFullscreen() : player.root.requestFullscreen?.());
+  $("theater-btn").addEventListener("click", toggleTheater);
+  $("fullscreen-btn").addEventListener("click", toggleFullscreen);
+  document.addEventListener("keydown", (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName)) return;
+    if (event.key.toLowerCase() === "t") toggleTheater();
+    if (event.key.toLowerCase() === "f") toggleFullscreen();
   });
 
-  // Instant "✂️ CLIP THAT SEJBO" button
-  const clipBtn = workspace.querySelector("[data-clip-stream-btn]");
-  clipBtn?.addEventListener("click", async () => {
-    clipBtn.disabled = true;
-    const origText = clipBtn.textContent;
-    clipBtn.textContent = "📸 CLIPPING...";
+  clipButton.addEventListener("click", async () => {
+    if (!document.body.dataset.user) return location.assign(`/login?next=${encodeURIComponent(location.pathname)}`);
+    // Save first, ask later: the moment would be gone by the time a name is typed
+    clipButton.disabled = true;
     try {
-      let posterData = "";
-      if (mainCanvas && !mainCanvas.hidden) {
-        posterData = mainCanvas.toDataURL("image/jpeg", 0.78);
+      const { id, url } = await postJson(`/api/v1/channels/${slug}/clip`);
+      const title = prompt(clipButton.dataset.title, $("channel-title").textContent);
+      if (title?.trim()) {
+        await fetch(`/watch/${id}/edit`, { method: "POST", body: new URLSearchParams({ title: title.trim() }) });
       }
-      const creator = (nickInput?.value || "AnonSejbo").trim();
-      const titlePrompt = prompt("Name this Sejbosejbo Clip:", `Certified Sejbosejbo moment on ${channelSlug.toUpperCase()}`);
-      if (!titlePrompt) {
-        clipBtn.disabled = false;
-        clipBtn.textContent = origText;
-        return;
-      }
-      const res = await fetch("/api/v1/clips/instant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          channel_slug: channelSlug,
-          title: titlePrompt,
-          creator,
-          poster_data: posterData
-        })
-      });
-      const payload = await res.json();
-      if (res.ok && payload.clipUrl) {
-        window.location.assign(payload.clipUrl);
-        return;
-      }
-    } catch {}
-    clipBtn.disabled = false;
-    clipBtn.textContent = origText;
+      toast(`✂️ ${title?.trim() || "OK"}`, url);
+    } catch (err) {
+      reportError(err);
+    }
+    clipButton.disabled = !player.live;
   });
 })();
 
-// --- Clips Voting (▲ Sej bo / ▼ Sej ne bo) ----------------------------------
-document.querySelectorAll("[data-clip-vote-widget]").forEach((widget) => {
-  const clipId = widget.dataset.clipId;
-  const upBtn = widget.querySelector('[data-vote="1"]');
-  const downBtn = widget.querySelector('[data-vote="-1"]');
-  const upSpan = widget.querySelector("[data-vote-up]");
-  const downSpan = widget.querySelector("[data-vote-down]");
-  let currentVote = null;
-
-  async function vote(val) {
-    const next = currentVote === val ? 0 : val;
-    try {
-      const res = await fetch(`/api/v1/clips/${clipId}/vote`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Device-Id": getDeviceId()
-        },
-        body: JSON.stringify({ value: next })
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      currentVote = next === 0 ? null : next;
-      upBtn?.classList.toggle("active", currentVote === 1);
-      downBtn?.classList.toggle("active", currentVote === -1);
-      if (upSpan) upSpan.textContent = data.upvotes;
-      if (downSpan) downSpan.textContent = data.downvotes;
-    } catch {}
+// --- Buttons used on several pages ------------------------------------------
+document.querySelectorAll("[data-follow]").forEach((button) => button.addEventListener("click", async () => {
+  try {
+    const follow = button.getAttribute("aria-pressed") !== "true";
+    const data = await postJson(`/api/v1/channels/${button.dataset.follow}/follow`, { follow });
+    button.setAttribute("aria-pressed", String(data.following));
+    button.classList.toggle("btn-lime", data.following);
+    button.classList.toggle("btn-pink", !data.following);
+    button.querySelector("[data-follow-label]").textContent = data.following ? button.dataset.labelOn : button.dataset.labelOff;
+    button.querySelector("[data-follow-count]").textContent = data.followers;
+  } catch (err) {
+    reportError(err);
   }
+}));
 
-  upBtn?.addEventListener("click", (e) => { e.preventDefault(); vote(1); });
-  downBtn?.addEventListener("click", (e) => { e.preventDefault(); vote(-1); });
+document.querySelectorAll("[data-share]").forEach((button) => button.addEventListener("click", async () => {
+  const url = location.origin + location.pathname;
+  // Copying needs HTTPS, so offer the link as text otherwise
+  if (!navigator.clipboard) return void prompt("Link:", url);
+  await navigator.clipboard.writeText(url);
+  const label = button.textContent;
+  button.textContent = button.dataset.done;
+  setTimeout(() => { button.textContent = label; }, 2000);
+}));
+
+document.querySelectorAll("[data-clip-vote-widget]").forEach((widget) => {
+  let current = 0;
+  widget.querySelectorAll("[data-vote]").forEach((button) => button.addEventListener("click", async () => {
+    const vote = Number(button.dataset.vote);
+    try {
+      const data = await postJson(`/api/v1/clips/${widget.dataset.clipId}/vote`, { value: current === vote ? 0 : vote });
+      current = data.value;
+      widget.querySelector("[data-vote-up]").textContent = data.upvotes;
+      widget.querySelector("[data-vote-down]").textContent = data.downvotes;
+      widget.querySelectorAll("[data-vote]").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.vote) === current)));
+    } catch (err) {
+      reportError(err);
+    }
+  }));
 });
 
-// --- Browser Broadcaster Studio (/studio) -----------------------------------
-(() => {
-  const studio = document.querySelector("[data-broadcaster-studio]");
-  if (!studio) return;
+document.querySelectorAll("form[data-confirm]").forEach((form) => form.addEventListener("submit", (event) => {
+  if (!confirm(form.dataset.confirm)) event.preventDefault();
+}));
 
-  const previewVideo = studio.querySelector("[data-studio-video]");
-  const previewCanvas = studio.querySelector("[data-studio-canvas]");
-  const channelSelect = studio.querySelector("[data-studio-channel]");
-  const overlayInput = studio.querySelector("[data-studio-overlay]");
-  const statusBadge = studio.querySelector("[data-studio-status]");
-  const goLiveBtn = studio.querySelector("[data-studio-golive]");
-  const stopBtn = studio.querySelector("[data-studio-stop]");
+document.querySelectorAll("select[data-auto-submit]").forEach((select) => {
+  select.addEventListener("change", () => select.form.submit());
+});
 
-  let mediaStream = null;
-  let broadcastTimer = null;
-  let studioWs = null;
-  let sourceMode = "synth";
+document.querySelectorAll("img[data-live-thumb]").forEach((img) => {
+  img.addEventListener("error", () => { img.hidden = true; });
+  img.addEventListener("load", () => { img.hidden = false; });
+  setInterval(() => { if (!document.hidden) img.src = `${img.src.split("?")[0]}?t=${Date.now()}`; }, 10000);
+});
 
-  function showPreview(mode) {
-    sourceMode = mode;
-    previewVideo.hidden = mode === "synth";
-    previewCanvas.hidden = mode !== "synth";
+document.querySelector("[data-bow-cap-btn]")?.addEventListener("click", async (event) => {
+  event.target.disabled = true;
+  try {
+    const data = await postJson("/api/v1/cap/worship");
+    document.querySelector("[data-bow-cap-count]").textContent = data.count.toLocaleString("en-US");
+    playChaosSfx("cap");
+    showCaps(data.caps);
+  } catch (err) {
+    reportError(err);
   }
-
-  studio.querySelector("[data-start-camera]")?.addEventListener("click", async () => {
-    try {
-      if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
-      mediaStream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 360 }, audio: true });
-      previewVideo.srcObject = mediaStream;
-      showPreview("webcam");
-    } catch (err) {
-      alert("Could not access camera: " + err.message);
-    }
-  });
-
-  studio.querySelector("[data-start-screen]")?.addEventListener("click", async () => {
-    try {
-      if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
-      mediaStream = await navigator.mediaDevices.getDisplayMedia({ video: { width: 960, height: 540 }, audio: true });
-      previewVideo.srcObject = mediaStream;
-      showPreview("screen");
-    } catch (err) {
-      alert("Could not capture screen: " + err.message);
-    }
-  });
-
-  studio.querySelector("[data-start-synth]")?.addEventListener("click", () => {
-    if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
-    mediaStream = null;
-    showPreview("synth");
-  });
-
-  function resetStudio() {
-    clearInterval(broadcastTimer);
-    if (statusBadge) {
-      statusBadge.textContent = "STANDBY (READY TO STREAM)";
-      statusBadge.style.background = "var(--hot)";
-      statusBadge.style.color = "#000";
-    }
-    goLiveBtn.hidden = false;
-    if (stopBtn) stopBtn.hidden = true;
-  }
-
-  goLiveBtn?.addEventListener("click", () => {
-    const slug = channelSelect?.value || "sejbosejbo";
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    if (studioWs) studioWs.close();
-    studioWs = new WebSocket(`${proto}//${location.host}/ws?channel=${encodeURIComponent(slug)}&role=broadcaster`);
-    const socket = studioWs;
-    // Also runs when the connection drops, so the studio never claims to be live when it is not
-    socket.addEventListener("close", () => {
-      if (studioWs === socket) resetStudio();
-    });
-
-    const captureCanvas = document.createElement("canvas");
-    captureCanvas.width = 640;
-    captureCanvas.height = 360;
-    const cctx = captureCanvas.getContext("2d");
-
-    studioWs.addEventListener("open", () => {
-      if (statusBadge) {
-        statusBadge.textContent = `🔴 BROADCASTING LIVE TO /live/${slug}`;
-        statusBadge.style.background = "var(--danger)";
-        statusBadge.style.color = "#fff";
-      }
-      goLiveBtn.hidden = true;
-      if (stopBtn) stopBtn.hidden = false;
-
-      broadcastTimer = setInterval(() => {
-        if (!studioWs || studioWs.readyState !== 1) return;
-        if (sourceMode !== "synth" && !previewVideo.hidden && previewVideo.readyState >= 2) {
-          cctx.drawImage(previewVideo, 0, 0, 640, 360);
-        } else if (previewCanvas) {
-          cctx.drawImage(previewCanvas, 0, 0, 640, 360);
-        }
-        const overlayText = overlayInput?.value.trim() || "";
-        if (overlayText) {
-          cctx.fillStyle = "#ffe03d";
-          cctx.fillRect(0, 322, 640, 38);
-          cctx.strokeStyle = "#000";
-          cctx.lineWidth = 3;
-          cctx.strokeRect(0, 322, 640, 38);
-          cctx.fillStyle = "#000";
-          cctx.font = '900 18px "Comic Sans MS", sans-serif';
-          cctx.fillText(overlayText, 12, 347);
-        }
-        const frame = captureCanvas.toDataURL("image/jpeg", 0.62);
-        studioWs.send(JSON.stringify({
-          type: "broadcaster_frame",
-          mode: sourceMode,
-          overlayText,
-          frame
-        }));
-      }, 220);
-    });
-  });
-
-  stopBtn?.addEventListener("click", () => {
-    if (studioWs) studioWs.close();
-    resetStudio();
-  });
-})();
-
-// --- Bottle Cap Shrine Worship (/sweat) -------------------------------------
-(() => {
-  const btn = document.querySelector("[data-bow-cap-btn]");
-  const countEl = document.querySelector("[data-bow-cap-count]");
-  if (!btn || !countEl) return;
-
-  btn.addEventListener("click", async () => {
-    btn.disabled = true;
-    try {
-      const res = await fetch("/api/v1/cap/worship", { method: "POST" });
-      const data = await res.json();
-      if (res.ok && typeof data.count === "number") {
-        countEl.textContent = data.count.toLocaleString("en-US");
-        playChaosSfx("cap");
-        setCapsBalance(getCapsBalance() + 10);
-      }
-    } catch {}
-    btn.disabled = false;
-  });
-})();
+  event.target.disabled = false;
+});
