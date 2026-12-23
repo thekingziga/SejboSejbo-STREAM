@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.1.0
+
+### New
+- Several qualities for every stream and saved video, with automatic switching and a quality menu
+- Graphics card encoding for NVIDIA, Intel and AMD, found automatically
+- OBS streams are recorded and can be clipped; viewers can rewind live streams
+- Installation without Docker on Linux and Windows
+- Limit for viewer traffic, and support for a CDN
+- Notifications, playlists, watch history with resume, comment replies, chat replay, reports
+- Moderators, raids, schedule, channel pictures and numbers for each stream
+
+### Upgrading from 2.0.0
+Replace `docker-compose.yml`. The new line `RELAY_RTMP_URL` turns on qualities, recording and clips for OBS streams.
+
 ## 2.0.0
 
 SEJBOSEJBO.TV is now a full streaming platform.

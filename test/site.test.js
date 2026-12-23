@@ -81,7 +81,7 @@ test("every page opens", async () => {
     "/sweat", "/login", "/register", "/search?q=cap%25", "/search", "/chat/klet_fm", "/robots.txt", "/sitemap.xml", "/health", "/api/v1/status", "/api/v1/videos", "/?lang=sl"]) {
     assert.equal((await request(url)).status, 200, url);
   }
-  for (const url of ["/studio", "/studio?channel=the_sweat", "/admin", "/account", "/following"]) {
+  for (const url of ["/studio", "/studio?channel=the_sweat", "/admin", "/account", "/following", "/notifications", "/history", "/playlists", "/browse?category=x"]) {
     assert.equal((await request(url, { cookie: admin })).status, 200, url);
   }
   for (const url of ["/nope", "/live/nope", "/watch/999", "/thumb/klet_fm.jpg", "/hls/klet_fm/..%2fsecret.m3u8"]) {
@@ -307,4 +307,92 @@ test("creating and deleting a channel", async () => {
   assert.equal((await request("/live/newone")).status, 200);
   await request("/studio/action", { cookie: admin, form: { slug: "newone", action: "delete_channel" } });
   assert.equal((await request("/live/newone")).status, 404);
+});
+
+test("moderators can clean the chat but not run the channel", async () => {
+  const helper = await register("mod_helper");
+  await request("/studio/moderators", { cookie: admin, form: { slug: "klet_fm", username: "mod_helper" } });
+  const mod = await socket("channel=klet_fm", { cookie: helper });
+  const guest = await socket("channel=klet_fm");
+  const owner = await socket("channel=klet_fm", { cookie: admin });
+  guest.json({ type: "chat", author: "Rude", body: "bad words" });
+  owner.json({ type: "chat", body: "hello from the owner" });
+  mod.json({ type: "chat", body: "mod here" });
+  await sleep(200);
+  const [bad, own, modMessage] = ["bad words", "hello from the owner", "mod here"].map((body) => mod.find("chat").find((m) => m.message.body === body).message);
+  assert.equal(modMessage.badge, "MOD");
+  mod.json({ type: "mod_ban", id: own.id });
+  mod.json({ type: "mod_ban", id: bad.id });
+  mod.json({ type: "studio_start" });
+  await sleep(200);
+  assert.deepEqual(guest.find("chat_delete").flatMap((m) => m.ids), [bad.id]);
+  assert.equal(mod.find("studio_ready").length, 0);
+  assert.equal((await request("/studio/moderators", { cookie: helper, form: { slug: "klet_fm", username: "mod_helper" } })).status, 403);
+  await request("/studio/moderators", { cookie: admin, form: { slug: "klet_fm", remove: "mod_helper" } });
+  guest.json({ type: "chat", author: "Rude", body: "still banned" });
+  owner.json({ type: "chat", body: "second" });
+  await sleep(200);
+  mod.json({ type: "mod_delete", id: mod.find("chat").find((m) => m.message.body === "second").message.id });
+  await sleep(150);
+  assert.equal(guest.find("chat_delete").length, 1, "a removed moderator has no power");
+  for (const ws of [mod, guest, owner]) ws.close();
+});
+
+test("playlists, history, notifications, replies and reports", async () => {
+  const [one, two] = [await register("list_one"), await register("list_two")];
+  assert.equal((await request("/watch/1/save", { cookie: one, form: { name: "<b>mine" } })).status, 303);
+  const list = (await (await request("/playlists", { cookie: one })).text()).match(/playlist\/(\d+)/)[1];
+  const page = await (await request(`/playlist/${list}`, { cookie: one })).text();
+  assert.match(page, /&lt;b&gt;mine/);
+  assert.match(page, new RegExp(`/watch/1\\?list=${list}`));
+  for (const cookie of [undefined, two]) assert.equal((await request(`/playlist/${list}`, { cookie })).status, 404);
+  assert.equal((await request(`/playlist/${list}/edit`, { cookie: two, form: { delete: 1 } })).status, 404);
+  assert.equal((await request("/watch/1/save", { cookie: two, form: { playlist: list } })).status, 403);
+  await request(`/playlist/${list}/edit`, { cookie: one, form: { name: "shared", is_public: 1 } });
+  assert.equal((await request(`/playlist/${list}`)).status, 200);
+  assert.equal((await request(`/watch/1?list=${list}`)).status, 200);
+
+  assert.equal((await request("/api/v1/videos/1/progress", { json: { position: 7 } })).status, 401);
+  await request("/api/v1/videos/1/progress", { cookie: one, json: { position: 7 } });
+  assert.match(await (await request("/history", { cookie: one })).text(), /class="watched-bar"/); // demo clips have no file to resume
+  assert.match(await (await request("/history", { cookie: one })).text(), /\/watch\/1"/);
+  await request("/history/clear", { cookie: one, form: {} });
+  assert.doesNotMatch(await (await request("/history", { cookie: one })).text(), /\/watch\/1"/);
+
+  await request("/watch/1/comment", { cookie: one, form: { body: "first!" } });
+  const parent = (await (await request("/watch/1", { cookie: one })).text()).match(/name="parent" value="(\d+)"/)[1];
+  await request("/watch/1/comment", { cookie: two, form: { body: "answer", parent } });
+  const bell = await (await request("/", { cookie: one })).text();
+  assert.match(bell, /class="bell"[^>]*>🔔<span>1</);
+  assert.match(await (await request("/notifications", { cookie: one })).text(), /list_two: answer/);
+  assert.match(await (await request("/", { cookie: one })).text(), /class="bell"[^>]*>🔔</);
+
+  assert.equal((await request("/report", { cookie: one, form: { url: "https://evil.example", reason: "x" } })).status, 404);
+  assert.equal((await request("/report", { cookie: one, form: { url: "/watch/1", reason: "<script>spam" } })).status, 200);
+  const adminPage = await (await request("/admin", { cookie: admin })).text();
+  assert.match(adminPage, /&lt;script&gt;spam/);
+  assert.equal((await request("/admin/report", { cookie: one, form: { id: 1 } })).status, 403);
+});
+
+test("schedule, pictures and raids", async () => {
+  await request("/studio/schedule", { cookie: admin, form: { slug: "klet_fm", title: "Big show", starts_at: new Date(Date.now() + 864e5).toISOString() } });
+  await request("/studio/schedule", { cookie: admin, form: { slug: "klet_fm", title: "Nonsense", starts_at: "yesterday" } });
+  const page = await (await request("/live/klet_fm")).text();
+  assert.match(page, /Big show/);
+  assert.doesNotMatch(page, /Nonsense/);
+
+  const send = (bytes, cookie) => {
+    const body = new FormData();
+    body.append("avatar", new Blob([bytes]), "a.png");
+    return request("/studio/images?channel=klet_fm", { method: "POST", body, cookie });
+  };
+  const user = await register("picture_thief");
+  assert.equal((await send(Buffer.alloc(40), user)).status, 403);
+  assert.equal((await send(Buffer.from("<svg onload=alert(1)>".padEnd(40)), admin)).status, 400);
+  assert.equal((await send(Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(40)]), admin)).status, 303);
+  assert.match(await (await request("/live/klet_fm")).text(), /\/uploads\/img_[0-9a-f]+\.png/);
+
+  assert.equal((await request("/studio/raid", { cookie: admin, form: { slug: "klet_fm", target: "the_sweat" } })).status, 409);
+  assert.equal((await request("/studio/raid", { cookie: user, form: { slug: "klet_fm", target: "the_sweat" } })).status, 403);
+  for (const url of ["/stream/nope/master.m3u8", "/uploads/.hls/x.ts", "/uploads/.parts/1.webm"]) assert.equal((await request(url)).status, 404, url);
 });

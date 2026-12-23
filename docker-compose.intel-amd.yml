@@ -1,0 +1,6 @@
+# Adds an Intel or AMD graphics chip. Needs /dev/dri/renderD128 on the server (in a VM: pass the chip through first).
+#   docker compose -f docker-compose.yml -f docker-compose.intel-amd.yml up -d
+services:
+  stream:
+    devices:
+      - /dev/dri:/dev/dri

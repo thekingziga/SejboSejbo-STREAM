@@ -8,17 +8,20 @@ JSON over HTTP under `/api/v1`, and a WebSocket at `/ws`. Write endpoints are ra
 |---|---|
 | `GET /health` | `{ ok, service, version }` |
 | `GET /api/v1/status` | `{ online, viewerCount, streamTitle, sejbometer, version, channels }` for the busiest channel, plus all channels |
-| `GET /api/v1/channels` | `{ channels }`. `live` is `null` or `{ source: "studio" \| "hls", startedAt, url?, overlay? }` |
+| `GET /api/v1/channels` | `{ channels }`. `live` is `null` or `{ source: "studio" \| "hls", startedAt, url?, qualities?, overlay? }` |
 | `GET /api/v1/videos` | The 50 newest videos with `url`, `poster` and `kind` (`vod`, `clip`, `upload`) |
 | `POST /api/v1/channels/:slug/vote` | `{ direction: "up" \| "down" }`, moves the Sejbometer |
 | `POST /api/v1/channels/:slug/follow` 🔒 | `{ follow: true \| false }` |
-| `POST /api/v1/channels/:slug/clip` 🔒 | `{ title? }`, saves the last 30 seconds of a studio stream, returns `{ id, url }` |
+| `POST /api/v1/channels/:slug/clip` 🔒 | `{ title? }`, saves the last 30 seconds of a live stream, returns `{ id, url }` |
 | `POST /api/v1/polls/:id/vote` | `{ option: "a" \| "b" }`, one vote per person (`409` after that) |
 | `POST /api/v1/clips/:id/vote` | `{ value: 1 \| -1 \| 0 }`, one vote per person |
 | `POST /api/v1/cap/worship` | Bows to the Bottle Cap |
 | `POST /api/v1/ingest/auth` | Called by MediaMTX (`authMethod: http`). Allows publishing to `live/<channel>` only with that channel's `key` in the query |
-| `GET /thumb/:slug.jpg` | Current preview picture of a studio stream |
-| `GET /hls/:slug/index.m3u8` | OBS stream of a channel |
+| `GET /thumb/:slug.jpg` | Current preview picture of a live stream |
+| `GET /stream/:run/master.m3u8` | Live stream in all qualities (HLS). The address is in `live.url` and changes with every stream. `503` when the viewer limit is reached |
+| `GET /hls/:slug/index.m3u8` | OBS stream straight from the relay, used when FFmpeg is missing |
+| `GET /api/v1/videos/:id/chat` | Chat replay of a recording: `{ messages: [{ at_sec, author, color, badge, body }] }` |
+| `POST /api/v1/videos/:id/progress` 🔒 | `{ position }`, remembers where you stopped |
 
 ## WebSocket `/ws?channel=<slug>`
 

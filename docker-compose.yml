@@ -16,6 +16,7 @@ services:
       # Internal addresses of the OBS relay below
       RELAY_API_URL: http://rtmp-hls-relay:9997
       RELAY_HLS_URL: http://rtmp-hls-relay:8888
+      RELAY_RTMP_URL: rtmp://rtmp-hls-relay:1935
     volumes:
       - app_data:/app/data
       - uploads_data:/app/uploads
@@ -23,7 +24,7 @@ services:
   # Receives OBS streams (RTMP). Viewers get the video through the site itself, so only 1935 is public.
   # Do not publish ports 8888 and 9997: the relay trusts everyone who can reach its API.
   rtmp-hls-relay:
-    image: bluenviron/mediamtx:latest
+    image: bluenviron/mediamtx:1.23.0
     container_name: sejbosejbo-rtmp
     restart: unless-stopped
     depends_on:

@@ -1256,3 +1256,35 @@ body.theater-mode .stream-stage-col { overflow-y: auto; height: calc(100vh - 64p
 body.theater-mode nav.main-nav { display: none; }
 .admin-row > form, .admin-row > a { flex-shrink: 0; }
 .admin-row button { white-space: nowrap; }
+
+/* --- QUALITY MENU, SOCIAL PAGES --- */
+.player-quality {
+  position: absolute; top: 12px; right: 12px; z-index: 23; width: auto; max-width: 60%; padding: 4px 8px;
+  font-size: 13px; font-weight: 900; background: rgba(0, 0, 0, 0.8); color: #fff; border: 2px solid #fff;
+}
+.player-quality option { background: #111; color: #fff; }
+.bell { position: relative; font-size: 22px; text-decoration: none; }
+.bell span {
+  position: absolute; top: -6px; right: -8px; min-width: 18px; padding: 0 4px; border: 2px solid #000; border-radius: 10px;
+  background: var(--danger); color: #000; font-size: 11px; font-weight: 900; text-align: center;
+}
+.notice-row { color: var(--text); text-decoration: none; }
+.notice-row.unseen { border-left: 8px solid var(--pink); padding-left: 10px; font-weight: 900; }
+.channel-banner { display: block; width: 100%; max-height: 180px; margin-bottom: 14px; object-fit: cover; border: 3px solid var(--line); }
+.watched-bar { position: absolute; left: 0; bottom: 0; z-index: 5; height: 6px; background: var(--danger); }
+.inline-menu { position: relative; }
+.inline-menu > summary { list-style: none; cursor: pointer; }
+.inline-menu > summary::-webkit-details-marker { display: none; }
+.inline-menu > .brutal-box { position: absolute; right: 0; z-index: 30; width: min(300px, 80vw); margin-top: 8px; }
+.stream-bio ~ .inline-menu > .brutal-box { right: auto; left: 0; }
+.replies { margin-left: 28px; }
+.replies summary { padding: 4px 0; cursor: pointer; font-size: 14px; }
+.chat-replay { height: 320px; overflow-y: auto; }
+.table-scroll { overflow-x: auto; }
+.stats-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.stats-table th, .stats-table td { padding: 6px 8px; border-bottom: 2px solid var(--panel-edge); text-align: left; }
+.raid-toast { font-size: 18px; background: var(--hot); color: #000; }
+@media (max-width: 640px) {
+  .inline-menu[open] { width: 100%; }
+  .inline-menu > .brutal-box { position: static; width: 100%; }
+}

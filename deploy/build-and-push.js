@@ -17,8 +17,8 @@ if (!config.password) {
 }
 
 const REPO = process.env.DOCKER_REPO || "thekingziga/sejbosejbo-stream";
-const ignoredDirs = new Set(["node_modules", "data", "uploads", ".git", "deploy"]);
-const ignoredFiles = new Set(["npm-debug.log", ".env", "ALL.md"]);
+const ignoredDirs = new Set(["node_modules", "data", "uploads", ".git", "bin", "runtime"]);
+const ignoredFiles = new Set(["npm-debug.log", ".env", "ALL.md", "sejbosejbo-stream.yaml"]);
 
 function connect() {
   return new Promise((resolve, reject) => {

@@ -616,10 +616,34 @@ document.querySelectorAll("[data-synth-canvas]").forEach(attachSynthCanvas);
       if (title) title.textContent = msg.title;
       $("pinned-text").textContent = msg.pinned;
       $("pinned-banner").hidden = !msg.pinned;
+    } else if (msg.type === "raid" && player) {
+      startRaid(msg);
     } else if (msg.type === "notify") {
+      const bell = document.querySelector(".bell");
+      if (bell && !bell.querySelector("span")) bell.append(Object.assign(document.createElement("span"), { textContent: "!" }));
       toast(msg.text, msg.url);
     }
   });
+
+  // The streamer sends everyone to another channel. A click on the message keeps the viewer here.
+  function startRaid({ name, url }) {
+    let seconds = 10;
+    const box = document.createElement("button");
+    box.type = "button";
+    box.className = "toast raid-toast";
+    const paint = () => { box.textContent = `🚀 RAID → ${name} (${seconds}) ✕`; };
+    const timer = setInterval(() => {
+      seconds -= 1;
+      paint();
+      if (seconds <= 0) location.assign(url);
+    }, 1000);
+    box.addEventListener("click", () => {
+      clearInterval(timer);
+      box.remove();
+    });
+    paint();
+    document.body.appendChild(box);
+  }
 
   if (!player) return;
 
@@ -666,6 +690,92 @@ document.querySelectorAll("[data-synth-canvas]").forEach(attachSynthCanvas);
     clipButton.disabled = !player.live;
   });
 })();
+
+// --- Watch page: qualities, resume, chat replay, next video --------------------
+(() => {
+  const video = document.querySelector("[data-watch-video]");
+  if (!video) return;
+  const sources = [...video.querySelectorAll("source")];
+  const menu = document.querySelector("[data-watch-quality]");
+  const saved = savedQuality();
+
+  function play(source, at) {
+    video.src = source.src;
+    video.addEventListener("loadedmetadata", () => { if (at) video.currentTime = at; }, { once: true });
+    video.play().catch(() => {});
+  }
+
+  const playable = sources.filter((s) => video.canPlayType(s.type));
+  if (menu) {
+    for (const s of [...playable].sort((a, b) => parseInt(b.dataset.label, 10) - parseInt(a.dataset.label, 10))) menu.add(new Option(s.dataset.label, s.src));
+    menu.addEventListener("change", () => {
+      const source = playable.find((s) => s.src === menu.value);
+      saveQuality(String(parseInt(source.dataset.label, 10) || "auto"));
+      play(source, video.currentTime);
+    });
+  }
+  const start = playable.find((s) => String(parseInt(s.dataset.label, 10)) === saved) || playable[0];
+  if (start && start !== playable[0]) play(start, Number(video.dataset.start));
+  else if (Number(video.dataset.start)) {
+    const seek = () => { video.currentTime = Number(video.dataset.start); };
+    if (video.readyState) seek();
+    else video.addEventListener("loadedmetadata", seek, { once: true });
+  }
+  if (menu && start) menu.value = start.src;
+
+  if (document.body.dataset.user) {
+    const save = () => {
+      if (video.currentTime < 3) return;
+      const body = JSON.stringify({ position: Math.floor(video.currentTime) });
+      fetch(`/api/v1/videos/${video.dataset.videoId}/progress`, { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true }).catch(() => {});
+    };
+    setInterval(() => { if (!video.paused) save(); }, 15000);
+    video.addEventListener("pause", save);
+    window.addEventListener("pagehide", save);
+  }
+
+  const auto = document.querySelector("[data-autoplay-next]");
+  const next = document.querySelector(".up-next .card");
+  try { auto.checked = localStorage.getItem("sejbosejbo_autoplay") !== "off"; } catch {}
+  auto.addEventListener("change", () => { try { localStorage.setItem("sejbosejbo_autoplay", auto.checked ? "on" : "off"); } catch {} });
+  video.addEventListener("ended", () => { if (auto.checked && next) location.assign(next.href); });
+
+  const replay = document.querySelector("[data-chat-replay]");
+  if (!replay) return;
+  fetch(replay.dataset.chatReplay).then((r) => r.json()).then(({ messages }) => {
+    let shown = 0;
+    const update = () => {
+      const count = messages.findIndex((m) => m.at_sec > video.currentTime);
+      const target = count < 0 ? messages.length : count;
+      if (target < shown) {
+        replay.replaceChildren();
+        shown = 0;
+      }
+      if (target === shown) return;
+      for (const m of messages.slice(Math.max(shown, target - 150), target)) {
+        const row = document.createElement("div");
+        row.className = "chat-msg";
+        row.innerHTML = `<span class="chat-badge ${escapeHtmlClient(m.badge)}">${escapeHtmlClient(m.badge)}</span> <span class="chat-author" style="color:${escapeHtmlClient(m.color)}">${escapeHtmlClient(m.author)}:</span> <span>${renderMessageBody(m.body)}</span>`;
+        replay.appendChild(row);
+      }
+      while (replay.children.length > 150) replay.firstElementChild.remove();
+      shown = target;
+      replay.scrollTop = replay.scrollHeight;
+    };
+    video.addEventListener("timeupdate", update);
+    video.addEventListener("seeked", update);
+    update();
+  }).catch(() => {});
+})();
+
+// --- Dates in the visitor's own time zone ------------------------------------
+document.querySelectorAll("time[data-local-time]").forEach((el) => {
+  el.textContent = new Date(el.dateTime).toLocaleString(document.documentElement.lang || undefined, { dateStyle: "medium", timeStyle: "short" });
+});
+document.querySelectorAll("[data-utc-input]").forEach((input) => input.addEventListener("change", () => {
+  const date = new Date(input.value);
+  input.form.elements[input.dataset.utcInput].value = Number.isNaN(date.getTime()) ? "" : date.toISOString();
+}));
 
 // --- Buttons used on several pages ------------------------------------------
 document.querySelectorAll("[data-follow]").forEach((button) => button.addEventListener("click", async () => {

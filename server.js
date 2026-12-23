@@ -1,3 +1,4 @@
+const { stopRelay } = require("./lib/relay"); // first: sets addresses the other modules read
 const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
@@ -15,15 +16,20 @@ const {
   safeEqual, setSessionCookie
 } = require("./lib/security");
 const {
-  deleteOldRecordings, deleteVideo, finishing, getLive, recoverRecordings, studioStreams
+  deleteOldRecordings, deleteVideo, finishing, getLive, getThumb, publicUrl, recoverRecordings, saveLiveClip, stopAllRelayStreams
 } = require("./lib/broadcast");
+const bandwidth = require("./lib/bandwidth");
+const { defaultHeights, getEncoder } = require("./lib/encoder");
+const { pauseVideoWork, videoFiles, waitingVideos, workOnVideos } = require("./lib/media");
+const { masterPlaylist, runs } = require("./lib/transcode");
 const {
-  activePoll, addCaps, attachLiveHub, broadcastMeter, broadcastToChannel, dropChannel, kickUser
+  activePoll, addCaps, attachLiveHub, broadcastMeter, broadcastToChannel, dropChannel, followersOf, kickUser, notifyUsers
 } = require("./lib/liveHub");
 const {
   SITE_URL, THEME_SCRIPT_HASH, VERSION, channelCard, chatColumn, escapeHtml, followButton, formatDate, formatDuration,
   getAllChannels, layout, livePlayer, notFound, parseTags, sortChannels, synth, translator, videoCard, withLiveInfo
 } = require("./lib/views");
+const social = require("./lib/social");
 
 const PORT = Number(process.env.PORT || 3030);
 const RTMP_PUBLIC_URL = process.env.RTMP_PUBLIC_URL || "";
@@ -73,7 +79,7 @@ app.use(compression());
 app.use(express.urlencoded({ extended: false, limit: "100kb" }));
 app.use(express.json({ limit: "1mb" }));
 app.use("/public", express.static(path.join(rootDir, "public"), { maxAge: "1h" }));
-app.use("/uploads", express.static(uploadDir, {
+app.use("/uploads", bandwidth.paceDownloads, express.static(uploadDir, {
   maxAge: "7d",
   // Visitor files must never run as a page on this site
   setHeaders: (res) => res.set("Content-Security-Policy", "default-src 'none'; media-src 'self'; sandbox")
@@ -260,6 +266,7 @@ app.post("/account/password", wrap(async (req, res) => {
 }));
 
 function deleteChannel(slug) {
+  social.deleteChannelData(findChannel(slug));
   for (const { id } of db.prepare("SELECT id FROM clips WHERE channel_slug = ?").all(slug)) deleteVideo(id);
   db.prepare("DELETE FROM poll_votes WHERE poll_id IN (SELECT id FROM polls WHERE channel_slug = ?)").run(slug);
   for (const table of ["polls", "chat_messages", "chat_bans", "follows"]) db.prepare(`DELETE FROM ${table} WHERE channel_slug = ?`).run(slug);
@@ -277,6 +284,7 @@ function deleteUser(id) {
   db.prepare("DELETE FROM clip_comments WHERE user_id = ?").run(id);
   db.prepare("DELETE FROM chat_messages WHERE sender = ?").run(`u${id}`);
   db.prepare("DELETE FROM follows WHERE user_id = ?").run(id);
+  social.deleteUserData(db.prepare("SELECT * FROM users WHERE id = ?").get(id));
   db.prepare("DELETE FROM users WHERE id = ?").run(id);
   return true;
 }
@@ -296,6 +304,7 @@ function renderStreamPage(req, res, channel) {
   const live = getAllChannels().filter((c) => c.slug !== ch.slug);
   const videos = db.prepare("SELECT * FROM clips WHERE channel_slug = ? AND status = 'ready' ORDER BY id DESC LIMIT 8").all(ch.slug);
   const latest = db.prepare("SELECT * FROM clips WHERE channel_slug <> ? AND status = 'ready' ORDER BY id DESC LIMIT 8").all(ch.slug);
+  const schedule = social.upcoming(ch.slug);
   const reactions = ["🎭", "🧢", "⚡", "🔥", "💦", "🧠"];
 
   res.send(layout({
@@ -303,7 +312,7 @@ function renderStreamPage(req, res, channel) {
     req, activeNav: "live", activeChannelSlug: ch.slug,
     meta: {
       description: `${ch.title} — ${ch.bio}`.slice(0, 200), type: "video.other",
-      image: SITE_URL && ch.live?.source === "studio" ? `${SITE_URL}/thumb/${ch.slug}.jpg` : ""
+      image: SITE_URL && ch.live ? `${SITE_URL}/thumb/${ch.slug}.jpg` : ""
     },
     body: `
     <div class="stream-workspace">
@@ -320,14 +329,15 @@ function renderStreamPage(req, res, channel) {
         </div>
 
         <div class="stream-info-card">
+          ${ch.banner ? `<img class="channel-banner" src="/uploads/${escapeHtml(ch.banner)}" alt="">` : ""}
           <div class="stream-header-row">
             <div class="streamer-identity">
-              <div class="streamer-avatar" style="background:${escapeHtml(ch.avatar_color)}"><img src="/public/logo.png" alt=""></div>
+              <div class="streamer-avatar" style="background:${escapeHtml(ch.avatar_color)}"><img src="${ch.avatar ? `/uploads/${escapeHtml(ch.avatar)}` : "/public/logo.png"}" alt=""></div>
               <div>
                 <h1 class="stream-title" data-channel-title>${escapeHtml(ch.title)}</h1>
                 <div class="stream-meta-tags">
                   <strong>${escapeHtml(ch.name)}</strong>
-                  <span class="tag-badge category">${escapeHtml(ch.category)}</span>
+                  <a class="tag-badge category" href="${escapeHtml(withLang(req, `/browse?category=${encodeURIComponent(ch.category)}`))}">${escapeHtml(ch.category)}</a>
                   ${ch.tagsList.map((tag) => `<span class="tag-badge">${escapeHtml(tag)}</span>`).join("")}
                 </div>
               </div>
@@ -338,6 +348,8 @@ function renderStreamPage(req, res, channel) {
             </div>
           </div>
           <p class="stream-bio">${escapeHtml(ch.bio)}</p>
+          ${schedule.length ? `<p>🗓️ <b>${L("Next streams", "Naslednji streami")}:</b></p><ul>${schedule.map((s) => `<li>${social.timeTag(s.starts_at)}: ${escapeHtml(s.title)}</li>`).join("")}</ul>` : ""}
+          ${social.reportMenu(req, `/live/${ch.slug}`)}
         </div>
 
         <div class="sejbometer-card">
@@ -413,7 +425,7 @@ app.get("/multistream", (req, res) => {
 });
 
 app.get("/thumb/:slug.jpg", (req, res) => {
-  const thumb = studioStreams.get(req.params.slug)?.thumb;
+  const thumb = getThumb(req.params.slug);
   if (!thumb) return res.sendStatus(404);
   res.type("jpg").send(thumb);
 });
@@ -424,10 +436,35 @@ app.get("/poster/:id.jpg", (req, res) => {
   res.set("Cache-Control", "public, max-age=86400").type(match[1]).send(Buffer.from(match[2], "base64"));
 });
 
-// OBS video travels through this site, so it works behind one HTTPS address
+// Live video in several qualities. Names never repeat, so a delivery network can keep every piece.
+app.get("/stream/:run/:file", (req, res) => {
+  const { file } = req.params;
+  const run = runs.get(req.params.run);
+  if (!run || !/^[a-z0-9_]+\.(m3u8|ts)$/.test(file)) return res.sendStatus(404);
+  res.set("Access-Control-Allow-Origin", "*");
+  if (file === "master.m3u8") {
+    const left = bandwidth.left();
+    const smallest = Math.min(...run.variants.map((v) => v.bitrate));
+    if (left < smallest) return res.status(503).json({ error: "Viewer limit reached" });
+    const fits = run.variants.filter((v) => v.bitrate <= left).map((v) => v.height);
+    // Most viewers settle at 1080p or below
+    bandwidth.reserve(Math.max(...run.variants.filter((v) => v.bitrate <= left && v.height <= 1080).map((v) => v.bitrate), smallest));
+    return res.type("application/vnd.apple.mpegurl").send(masterPlaylist(run, fits.length === run.variants.length ? 0 : Math.max(...fits)));
+  }
+  const playlist = file.endsWith(".m3u8");
+  res.set("Cache-Control", playlist ? "public, max-age=1" : "public, max-age=3600, immutable");
+  res.type(playlist ? "application/vnd.apple.mpegurl" : "video/mp2t");
+  res.sendFile(path.join(run.dir, file), { cacheControl: false, dotfiles: "allow" }, (err) => {
+    if (err && !res.headersSent) res.sendStatus(404);
+    else if (!err && !playlist) bandwidth.count(Number(res.get("Content-Length")) || 0);
+  });
+});
+
+// Without FFmpeg, OBS video comes straight from the relay. It travels through this site, so it works behind one HTTPS address
 app.get("/hls/:slug/:file", wrap(async (req, res) => {
   const { slug, file } = req.params;
   if (!RELAY_HLS_URL || !/^[a-z0-9_-]+$/.test(slug) || !/^[\w-][\w.-]*\.(m3u8|mp4|m4s|ts)$/.test(file)) return res.sendStatus(404);
+  if (file === "index.m3u8" && bandwidth.left() <= 0) return res.status(503).json({ error: "Viewer limit reached" });
   const abort = new AbortController();
   res.on("close", () => abort.abort());
   let upstream;
@@ -439,7 +476,7 @@ app.get("/hls/:slug/:file", wrap(async (req, res) => {
   res.status(upstream.status);
   res.type(file.endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : upstream.headers.get("content-type") || "video/mp4");
   if (!upstream.body) return res.end();
-  await pipeline(Readable.fromWeb(upstream.body), res).catch(() => {});
+  await pipeline(Readable.fromWeb(upstream.body).on("data", (part) => bandwidth.count(part.length)), res).catch(() => {});
 }));
 
 // --- CHANNEL DIRECTORY, SEARCH, FOLLOWING -----------------------------------
@@ -447,11 +484,14 @@ app.get("/browse", (req, res) => {
   const t = getCopy(req);
   const L = translator(req);
   const user = getUser(req);
+  const category = text(req.query.category, 48);
+  const categories = db.prepare("SELECT DISTINCT category FROM channels ORDER BY category").all().map((r) => r.category);
   res.send(layout({
     title: t.browseHeading, req, activeNav: "browse",
     body: `
     ${sectionHead(`📺 ${t.browseHeading}`, t.browseSub)}
-    ${grid(getAllChannels().map((ch) => channelCard(req, ch)), L("No channels yet.", "Kanalov še ni."))}
+    <div class="filter-row">${["", ...categories].map((c) => `<a class="button btn-small ${c === category ? "btn-hot" : ""}" href="${escapeHtml(withLang(req, c ? `/browse?category=${encodeURIComponent(c)}` : "/browse"))}">${c ? escapeHtml(c) : L("All", "Vse")}</a>`).join("")}</div>
+    ${grid(getAllChannels().filter((ch) => !category || ch.category === category).map((ch) => channelCard(req, ch)), L("No channels yet.", "Kanalov še ni."))}
     ${canCreate(user) ? `
     <div class="brutal-box medium" id="create">
       <h2>➕ ${L("CREATE A CHANNEL", "USTVARI KANAL")}</h2>
@@ -621,8 +661,20 @@ app.post("/videos/upload", (req, res, next) => {
     channel, user: getUser(req), filename: req.file.filename, kind: "upload",
     title: text(req.body.title, 120) || "Untitled Sejbosejbo", description: text(req.body.description, 2000)
   });
+  notifyUsers(followersOf(channel.slug), `🎞️ ${channel.name}: ${text(req.body.title, 120)}`, `/watch/${id}`);
+  workOnVideos();
   res.redirect(`/watch/${id}`);
 });
+
+// Files of a video, the one to start with first. Browsers skip types they cannot play.
+function videoSources(clip) {
+  const type = clip.filename.endsWith(".webm") ? "video/webm" : "video/mp4";
+  const original = { url: publicUrl(`/uploads/${clip.filename}`), type, height: clip.height, label: clip.height ? `${clip.height}p (original)` : "Original" };
+  const versions = videoFiles(clip.id).map((f) => ({ url: publicUrl(`/uploads/${f.filename}`), type: "video/mp4", height: f.height, label: `${f.height}p` }));
+  const all = [original, ...versions];
+  const first = clip.height > 1080 ? versions.find((v) => v.height <= 1080) || original : original;
+  return [first, ...all.filter((f) => f !== first)];
+}
 
 app.get(["/watch/:id", "/clip/:id"], (req, res) => {
   const L = translator(req);
@@ -634,10 +686,20 @@ app.get(["/watch/:id", "/clip/:id"], (req, res) => {
     clip.views += 1;
   }
   const channel = findChannel(clip.channel_slug);
-  const comments = db.prepare("SELECT * FROM clip_comments WHERE clip_id = ? ORDER BY id DESC LIMIT 200").all(clip.id);
-  const next = db.prepare(`
+  const allComments = db.prepare("SELECT * FROM clip_comments WHERE clip_id = ? ORDER BY id DESC LIMIT 400").all(clip.id);
+  const comments = allComments.filter((c) => !c.parent_id);
+  const list = req.query.list ? social.findPlaylist(req.query.list) : null;
+  const queue = social.canSeePlaylist(user, list) ? social.playlistVideos(list.id) : null;
+  const position = user ? db.prepare("SELECT position FROM history WHERE user_id = ? AND clip_id = ?").get(user.id, clip.id)?.position || 0 : 0;
+  const files = clip.filename ? videoSources(clip) : [];
+  const next = queue ? [...queue.slice(queue.findIndex((v) => v.id === clip.id) + 1)] : db.prepare(`
     SELECT * FROM clips WHERE status = 'ready' AND id <> ? ORDER BY channel_slug = ? DESC, id DESC LIMIT 8`).all(clip.id, clip.channel_slug);
   const editor = canEditVideo(user, clip);
+  const comment = (c) => `
+    <div class="chat-msg comment">
+      <div><strong>${escapeHtml(c.author)}</strong> <small>${formatDate(c.created_at)}</small><br>${escapeHtml(c.body)}</div>
+      ${editor || (user && c.user_id === user.id) ? `<form method="POST" action="/watch/${clip.id}/comment/${c.id}/delete"><button type="submit" class="btn-small" aria-label="${L("Delete comment", "Izbriši komentar")}">✕</button></form>` : ""}
+    </div>`;
   res.send(layout({
     title: clip.title, req, activeNav: "clips", activeChannelSlug: clip.channel_slug,
     meta: {
@@ -649,7 +711,9 @@ app.get(["/watch/:id", "/clip/:id"], (req, res) => {
       <div>
         <div class="player-frame">
           ${clip.filename
-            ? `<video class="player-video" src="/uploads/${escapeHtml(clip.filename)}" ${clip.poster_data ? `poster="/poster/${clip.id}.jpg"` : ""} controls autoplay playsinline></video>`
+            ? `<video class="player-video" data-watch-video data-video-id="${clip.id}" data-start="${clip.duration_sec && position > clip.duration_sec * 0.95 ? 0 : position}" ${clip.poster_data ? `poster="/poster/${clip.id}.jpg"` : ""} controls autoplay playsinline>
+                ${files.map((f) => `<source src="${escapeHtml(f.url)}" type="${f.type}" data-label="${f.label}">`).join("")}</video>
+              ${files.length > 1 ? `<select class="player-quality" data-watch-quality aria-label="${L("Quality", "Kakovost")}"></select>` : ""}`
             : synth(clip.synth_preset, clip.title)}
         </div>
         <div class="stream-info-card">
@@ -663,6 +727,8 @@ app.get(["/watch/:id", "/clip/:id"], (req, res) => {
               <button type="button" class="btn-lime" data-vote="1">▲ SEJ BO <span data-vote-up>${clip.upvotes}</span></button>
               <button type="button" class="btn-danger" data-vote="-1">▼ NE BO <span data-vote-down>${clip.downvotes}</span></button>
               <button type="button" data-share data-done="${L("✓ LINK COPIED", "✓ KOPIRANO")}">🔗 ${L("SHARE", "DELI")}</button>
+              ${social.saveMenu(req, clip)}
+              ${social.reportMenu(req, `/watch/${clip.id}`)}
             </div>
           </div>
           ${clip.description ? `<p class="video-description">${escapeHtml(clip.description)}</p>` : ""}
@@ -678,20 +744,25 @@ app.get(["/watch/:id", "/clip/:id"], (req, res) => {
           </details>` : ""}
         </div>
         <div class="brutal-box">
-          <h3>💬 ${L("COMMENTS", "KOMENTARJI")} (${comments.length})</h3>
+          <h3>💬 ${L("COMMENTS", "KOMENTARJI")} (${allComments.length})</h3>
           ${user
             ? `<form method="POST" action="/watch/${clip.id}/comment" class="comment-form">
                 <input type="text" name="body" required maxlength="400" aria-label="${L("Comment", "Komentar")}" placeholder="${L("Declare this Sejbosejbo...", "Razglasi to za Sejbosejbo...")}">
                 <button type="submit" class="btn-pink">${L("Post", "Objavi")}</button></form>`
             : `<p><a href="${withLang(req, `/login?next=/watch/${clip.id}`)}">${L("Log in to comment", "Prijavi se za komentiranje")}</a></p>`}
-          ${comments.map((c) => `
-            <div class="chat-msg comment">
-              <div><strong>${escapeHtml(c.author)}</strong> <small>${formatDate(c.created_at)}</small><br>${escapeHtml(c.body)}</div>
-              ${editor || (user && c.user_id === user.id) ? `<form method="POST" action="/watch/${clip.id}/comment/${c.id}/delete"><button type="submit" class="btn-small" aria-label="${L("Delete comment", "Izbriši komentar")}">✕</button></form>` : ""}
+          ${comments.map((c) => `${comment(c)}
+            <div class="replies">
+              ${allComments.filter((r) => r.parent_id === c.id).reverse().map(comment).join("")}
+              ${user ? `<details><summary>↩ ${L("Reply", "Odgovori")}</summary><form method="POST" action="/watch/${clip.id}/comment" class="comment-form"><input type="hidden" name="parent" value="${c.id}">
+                <input type="text" name="body" required maxlength="400" aria-label="${L("Reply", "Odgovori")}"><button type="submit" class="btn-pink btn-small">${L("Post", "Objavi")}</button></form></details>` : ""}
             </div>`).join("")}
         </div>
       </div>
-      <aside class="up-next"><h3>${L("UP NEXT", "NAPREJ")}</h3>${next.map((v) => videoCard(req, v)).join("")}</aside>
+      <aside class="up-next">
+        ${social.chatReplay(req, clip)}
+        <h3>${queue ? `📂 ${escapeHtml(list.name)}` : L("UP NEXT", "NAPREJ")}</h3>
+        <label class="check"><input type="checkbox" data-autoplay-next> ${L("Play the next video by itself", "Samodejno predvajaj naslednjega")}</label>
+        ${next.map((v) => videoCard(req, v, queue ? `?list=${list.id}` : "")).join("")}</aside>
     </div>`
   }));
 });
@@ -721,8 +792,13 @@ app.post("/watch/:id/comment", requireLogin, rateLimit("comment", 10, 60000), (r
   const user = getUser(req);
   const body = text(req.body.body, 400);
   if (body) {
-    db.prepare("INSERT INTO clip_comments (clip_id, author, body, created_at, user_id) VALUES (?, ?, ?, ?, ?)")
-      .run(clip.id, user.username, body, new Date().toISOString(), user.id);
+    let parent = db.prepare("SELECT * FROM clip_comments WHERE id = ? AND clip_id = ?").get(Number(req.body.parent) || 0, clip.id);
+    const answered = parent;
+    if (parent?.parent_id) parent = { id: parent.parent_id }; // one level is enough
+    db.prepare("INSERT INTO clip_comments (clip_id, author, body, created_at, user_id, parent_id) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(clip.id, user.username, body, new Date().toISOString(), user.id, parent?.id || 0);
+    const reader = answered ? answered.user_id : clip.user_id;
+    if (reader !== user.id && db.prepare("SELECT 1 FROM users WHERE id = ?").get(reader)) notifyUsers([reader], `💬 ${user.username}: ${body.slice(0, 80)}`, `/watch/${clip.id}`);
   }
   res.redirect(303, `/watch/${clip.id}`);
 });
@@ -733,7 +809,7 @@ app.post("/watch/:id/comment/:comment/delete", requireLogin, (req, res) => {
   if (!comment) return notFound(req, res);
   const user = getUser(req);
   if (comment.user_id !== user.id && !canEditVideo(user, clip)) return res.status(403).json({ error: "Not allowed" });
-  db.prepare("DELETE FROM clip_comments WHERE id = ?").run(comment.id);
+  db.prepare("DELETE FROM clip_comments WHERE id = ?1 OR parent_id = ?1").run(comment.id);
   res.redirect(303, `/watch/${clip.id}`);
 });
 
@@ -843,6 +919,8 @@ app.get("/studio", (req, res) => {
           </form>`}
         </div>
 
+        ${social.studioExtras(req, channel, field)}
+
         <div class="brutal-box">
           <h3>🧹 ${L("MODERATION", "MODERIRANJE")}</h3>
           <p>${L("Point at a chat message to delete it, mute its author for 10 minutes or ban them.", "Pomakni se na sporočilo, da ga izbrišeš, avtorja utišaš za 10 minut ali mu prepoveš klepet.")}</p>
@@ -863,6 +941,8 @@ function ownChannel(req, res, next) {
   req.channel = channel;
   next();
 }
+
+social.register(app, { findChannel, findVideo, grid, message, ownChannel, requireLogin, sectionHead });
 
 app.post("/studio/update", ownChannel, (req, res) => {
   const { channel, body } = req;
@@ -961,8 +1041,10 @@ app.get("/sweat", (req, res) => {
 });
 
 // --- ADMIN ------------------------------------------------------------------
-app.get("/admin", (req, res) => {
+app.get("/admin", wrap(async (req, res) => {
   const L = translator(req);
+  const encoder = await getEncoder();
+  const reports = db.prepare("SELECT * FROM reports ORDER BY id DESC LIMIT 100").all();
   const channels = getAllChannels();
   const videos = db.prepare("SELECT * FROM clips WHERE status = 'ready' ORDER BY id DESC LIMIT 30").all();
   const users = db.prepare("SELECT * FROM users WHERE id > 0 ORDER BY id DESC LIMIT 200").all();
@@ -978,6 +1060,18 @@ app.get("/admin", (req, res) => {
     ${sectionHead("🛡️ ADMIN", `${L("Videos use", "Videi zasedajo")} ${gb(used)}, ${L("free on disk", "prosto na disku")}: ${gb(disk.bavail * disk.bsize)}. ${L("Viewers now", "Gledalcev zdaj")}: ${channels.reduce((sum, c) => sum + c.viewers, 0)}.`)}
     <div class="studio-grid">
       <div class="stack">
+        <div class="brutal-box"><h3>🎬 ${L("VIDEO ENGINE", "VIDEO")}</h3>
+          <p>${encoder.available
+            ? `<b>${L("Encoder", "Kodirnik")}:</b> ${escapeHtml(encoder.label)}${encoder.name === "cpu" ? ` (${L("no graphics card found, see the GPU guide in the README", "grafične kartice ni, glej navodila za GPU v README")})` : ` GPU ✓`}<br><b>${L("Qualities", "Kakovosti")}:</b> original, ${defaultHeights(encoder).map((h) => `${h}p`).join(", ")}`
+            : L("FFmpeg is not installed: viewers get only the original quality.", "FFmpeg ni nameščen: gledalci dobijo le izvirno kakovost.")}
+          <br><b>${L("Video traffic now", "Video promet zdaj")}:</b> ${(bandwidth.traffic() / 1000).toFixed(1)} Mbit/s${bandwidth.LIMIT ? ` / ${bandwidth.LIMIT / 1000}` : ""}
+          ${process.env.CDN_URL ? `<br><b>CDN:</b> ${escapeHtml(process.env.CDN_URL)}` : ""}
+          <br><b>${L("Videos waiting for smaller versions", "Videi, ki čakajo na manjše različice")}:</b> ${waitingVideos()}</p>
+        </div>
+        <div class="brutal-box"><h3>🚩 ${L("REPORTS", "PRIJAVE")} (${reports.length})</h3>
+          ${reports.map((r) => `<div class="admin-row"><div><a href="${escapeHtml(r.url)}"><strong>${escapeHtml(r.subject)}</strong></a><br>${escapeHtml(r.reason)}<br><small>${escapeHtml(r.reporter)} &middot; ${formatDate(r.created_at)}</small></div>
+            <form method="POST" action="/admin/report"><input type="hidden" name="id" value="${r.id}"><button type="submit" class="btn-small btn-lime">${L("Done", "Urejeno")}</button></form></div>`).join("") || `<p>${L("No reports.", "Ni prijav.")}</p>`}
+        </div>
         <div class="brutal-box"><h3>📡 ${L("CHANNELS", "KANALI")} (${channels.length})</h3>
           ${channels.map((c) => `<div class="admin-row"><div><strong>${c.is_live ? "🔴 " : ""}${escapeHtml(c.name)}</strong><br><small>/live/${c.slug} &middot; 💛 ${c.followers} &middot; ${L("owner", "lastnik")}: ${escapeHtml(db.prepare("SELECT username FROM users WHERE id = ?").get(c.owner_id)?.username || "?")}</small></div>
             <a class="button btn-small btn-hot" href="/studio?channel=${c.slug}">${L("Manage", "Uredi")}</a></div>`).join("")}
@@ -998,7 +1092,7 @@ app.get("/admin", (req, res) => {
       </div>
     </div>`
   }));
-});
+}));
 
 app.post("/admin/user", wrap(async (req, res) => {
   const L = translator(req);
@@ -1094,16 +1188,15 @@ app.post("/api/v1/polls/:id/vote", rateLimit("poll", 10, 60000), (req, res) => {
   res.json({ ok: true, poll: updated });
 });
 
-// Saves the last 30 seconds of a studio stream
+// Saves the last 30 seconds of a live stream
 app.post("/api/v1/channels/:slug/clip", rateLimit("clip", 5, 60000), requireLogin, wrap(async (req, res) => {
   const L = translator(req);
   const channel = findChannel(req.params.slug);
   if (!channel || !getLive(channel)) return res.status(409).json({ error: L("This channel is not live.", "Ta kanal ni v živo.") });
-  const stream = studioStreams.get(channel.slug);
-  if (!stream) return res.status(409).json({ error: L("Clips work for studio streams only, not for OBS streams yet.", "Izseki delujejo le za streame iz studia, za OBS še ne.") });
-  const clip = await stream.saveClip();
+  const clip = await saveLiveClip(channel.slug);
   if (!clip) return res.status(409).json({ error: L("Nothing to clip yet.", "Ni še česa izrezati.") });
   const id = saveVideo({ channel, user: getUser(req), kind: "clip", title: text(req.body?.title, 120) || channel.title, ...clip });
+  workOnVideos();
   res.json({ ok: true, id, url: `/watch/${id}` });
 }));
 
@@ -1160,10 +1253,14 @@ function housekeeping() {
       SELECT id FROM chat_messages WHERE channel_slug = ?1 ORDER BY id DESC LIMIT 1 OFFSET 500)`).run(slug);
   }
   db.prepare("DELETE FROM chat_bans WHERE until < ?").run(Date.now());
+  const monthAgo = new Date(Date.now() - 30 * 86400000).toISOString();
+  db.prepare("DELETE FROM notifications WHERE created_at < ?").run(monthAgo);
+  db.prepare("DELETE FROM schedule WHERE starts_at < ?").run(new Date(Date.now() - 86400000).toISOString());
 }
 
 server.listen(PORT, () => {
   console.log(`[SEJBOSEJBO.TV] Live Streaming Server running at http://localhost:${PORT}`);
+  getEncoder();
   recoverRecordings().catch((err) => console.error("[vod]", err));
   housekeeping();
   setInterval(housekeeping, 3600000).unref();
@@ -1176,9 +1273,12 @@ async function shutdown() {
   stopping = true;
   console.log("[SEJBOSEJBO.TV] Stopping, saving recordings...");
   server.close();
+  pauseVideoWork(true);
   for (const ws of wss.clients) ws.terminate();
+  stopAllRelayStreams();
   await new Promise((resolve) => setTimeout(resolve, 200));
   await Promise.allSettled(finishing);
+  stopRelay();
   db.close();
   process.exit(0);
 }

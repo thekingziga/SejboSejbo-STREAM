@@ -6,3 +6,6 @@ uploads/*
 !uploads/.gitkeep
 .env
 .DS_Store
+bin/
+runtime/
+start.cmd
