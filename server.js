@@ -137,7 +137,6 @@ function layout({ title, body, req, activeNav = "live", activeChannelSlug = "sej
     } catch (e) {}
   </script>
   <link rel="stylesheet" href="${assetUrl("styles.css")}">
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" defer></script>
 </head>
 <body>
   <header class="topbar">

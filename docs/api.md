@@ -78,4 +78,4 @@ Connect to `ws://<host>/ws?channel=sejbosejbo` (add `&role=broadcaster` when str
   - `{ "type": "redeem", "reward": "microwave" | "brain" | "siren" | "cap" | "confetti", "author": "Nick" }`
   - `{ "type": "broadcaster_frame", "mode": "webcam" | "screen", "overlayText": "...", "frame": "data:image/jpeg;base64,..." }`
 - **Server -> Client messages**:
-  - `init`, `viewers`, `chat`, `meter`, `reaction`, `alert`, `live_frame`, `poll_update`.
+  - `init`, `viewers`, `chat`, `meter`, `reaction`, `alert`, `live_frame`, `live_end`, `poll_update`.

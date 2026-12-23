@@ -78,6 +78,11 @@
   box-sizing: border-box;
 }
 
+/* Component display rules must never override the hidden attribute */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -558,6 +563,12 @@ body.theater-mode .player-frame {
 }
 
 .player-controls-left,
+/* Leave room for the native play/volume bar while an HLS video is showing */
+.player-video:not([hidden]) ~ .player-controls {
+  bottom: 72px;
+  background: none;
+}
+
 .player-controls-right {
   display: flex;
   align-items: center;

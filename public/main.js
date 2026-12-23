@@ -454,18 +454,65 @@ document.querySelectorAll("[data-synth-canvas]").forEach(attachSynthCanvas);
     chatList.scrollTop = chatList.scrollHeight;
   }
 
+  // Browsers block autoplay with sound until the viewer interacts, so fall back to muted
+  function playHls() {
+    if (hlsVideo.hidden) return;
+    hlsVideo.play().catch((err) => {
+      if (err.name !== "NotAllowedError") return;
+      hlsVideo.muted = true;
+      hlsVideo.play().catch(() => {});
+    });
+  }
+
   // Optional HLS playback (Owncast / OBS RTMP-to-HLS stream)
   if (hlsUrl && hlsVideo) {
     hlsVideo.hidden = false;
     if (mainCanvas) mainCanvas.hidden = true;
+    hlsVideo.addEventListener("loadedmetadata", playHls, { once: true });
     if (hlsVideo.canPlayType("application/vnd.apple.mpegurl")) {
       hlsVideo.src = hlsUrl;
-    } else if (window.Hls && window.Hls.isSupported()) {
-      const hls = new window.Hls();
-      hls.loadSource(hlsUrl);
-      hls.attachMedia(hlsVideo);
     } else {
-      hlsVideo.src = hlsUrl;
+      // Load hls.js only when this browser needs it, and wait until it is ready
+      const script = document.createElement("script");
+      script.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
+      script.onload = () => {
+        if (!window.Hls?.isSupported()) return;
+        const hls = new window.Hls();
+        hls.loadSource(hlsUrl);
+        hls.attachMedia(hlsVideo);
+      };
+      document.head.appendChild(script);
+    }
+  }
+
+  // Browser studio broadcast: takes over the player, then hands it back when it ends
+  let liveFrameTimer = null;
+  function showLiveFrame(frame) {
+    if (!liveImg) return;
+    liveImg.src = frame;
+    if (liveImg.hidden) {
+      liveImg.hidden = false;
+      if (mainCanvas) mainCanvas.hidden = true;
+      if (hlsVideo) {
+        hlsVideo.pause();
+        hlsVideo.hidden = true;
+      }
+    }
+    // Covers a broadcaster that vanished without closing its connection
+    clearTimeout(liveFrameTimer);
+    liveFrameTimer = setTimeout(endLiveFrame, 10000);
+  }
+
+  function endLiveFrame() {
+    clearTimeout(liveFrameTimer);
+    if (!liveImg || liveImg.hidden) return;
+    liveImg.hidden = true;
+    liveImg.removeAttribute("src");
+    if (hlsUrl && hlsVideo) {
+      hlsVideo.hidden = false;
+      playHls();
+    } else if (mainCanvas) {
+      mainCanvas.hidden = false;
     }
   }
 
@@ -547,11 +594,7 @@ document.querySelectorAll("[data-synth-canvas]").forEach(attachSynthCanvas);
       if (data.type === "init") {
         viewerCountEls.forEach((el) => { el.textContent = data.viewers; });
         updateMeterUI(data.sejbometer, data.sejboUp, data.sejboDown);
-        if (data.liveFrame && liveImg) {
-          liveImg.src = data.liveFrame;
-          liveImg.hidden = false;
-          if (mainCanvas) mainCanvas.hidden = true;
-        }
+        if (data.liveFrame) showLiveFrame(data.liveFrame);
       } else if (data.type === "viewers") {
         viewerCountEls.forEach((el) => { el.textContent = data.viewers; });
       } else if (data.type === "chat" && data.message) {
@@ -569,10 +612,10 @@ document.querySelectorAll("[data-synth-canvas]").forEach(attachSynthCanvas);
       } else if (data.type === "alert") {
         if (data.message) appendChatMessage(data.message);
         showStreamAlert(data.text, data.reward);
-      } else if (data.type === "live_frame" && liveImg) {
-        liveImg.src = data.frame;
-        liveImg.hidden = false;
-        if (mainCanvas) mainCanvas.hidden = true;
+      } else if (data.type === "live_frame") {
+        showLiveFrame(data.frame);
+      } else if (data.type === "live_end") {
+        endLiveFrame();
       } else if (data.type === "poll_update" && data.poll) {
         const aSpan = workspace.querySelector("[data-poll-votes-a]");
         const bSpan = workspace.querySelector("[data-poll-votes-b]");
@@ -829,13 +872,18 @@ document.querySelectorAll("[data-clip-vote-widget]").forEach((widget) => {
   let studioWs = null;
   let sourceMode = "synth";
 
+  function showPreview(mode) {
+    sourceMode = mode;
+    previewVideo.hidden = mode === "synth";
+    previewCanvas.hidden = mode !== "synth";
+  }
+
   studio.querySelector("[data-start-camera]")?.addEventListener("click", async () => {
     try {
       if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
       mediaStream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 360 }, audio: true });
       previewVideo.srcObject = mediaStream;
-      previewVideo.hidden = false;
-      sourceMode = "webcam";
+      showPreview("webcam");
     } catch (err) {
       alert("Could not access camera: " + err.message);
     }
@@ -846,8 +894,7 @@ document.querySelectorAll("[data-clip-vote-widget]").forEach((widget) => {
       if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
       mediaStream = await navigator.mediaDevices.getDisplayMedia({ video: { width: 960, height: 540 }, audio: true });
       previewVideo.srcObject = mediaStream;
-      previewVideo.hidden = false;
-      sourceMode = "screen";
+      showPreview("screen");
     } catch (err) {
       alert("Could not capture screen: " + err.message);
     }
@@ -856,15 +903,30 @@ document.querySelectorAll("[data-clip-vote-widget]").forEach((widget) => {
   studio.querySelector("[data-start-synth]")?.addEventListener("click", () => {
     if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
     mediaStream = null;
-    previewVideo.hidden = true;
-    sourceMode = "synth";
+    showPreview("synth");
   });
+
+  function resetStudio() {
+    clearInterval(broadcastTimer);
+    if (statusBadge) {
+      statusBadge.textContent = "STANDBY (READY TO STREAM)";
+      statusBadge.style.background = "var(--hot)";
+      statusBadge.style.color = "#000";
+    }
+    goLiveBtn.hidden = false;
+    if (stopBtn) stopBtn.hidden = true;
+  }
 
   goLiveBtn?.addEventListener("click", () => {
     const slug = channelSelect?.value || "sejbosejbo";
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     if (studioWs) studioWs.close();
     studioWs = new WebSocket(`${proto}//${location.host}/ws?channel=${encodeURIComponent(slug)}&role=broadcaster`);
+    const socket = studioWs;
+    // Also runs when the connection drops, so the studio never claims to be live when it is not
+    socket.addEventListener("close", () => {
+      if (studioWs === socket) resetStudio();
+    });
 
     const captureCanvas = document.createElement("canvas");
     captureCanvas.width = 640;
@@ -910,15 +972,8 @@ document.querySelectorAll("[data-clip-vote-widget]").forEach((widget) => {
   });
 
   stopBtn?.addEventListener("click", () => {
-    clearInterval(broadcastTimer);
     if (studioWs) studioWs.close();
-    if (statusBadge) {
-      statusBadge.textContent = "STANDBY (READY TO STREAM)";
-      statusBadge.style.background = "var(--hot)";
-      statusBadge.style.color = "#000";
-    }
-    goLiveBtn.hidden = false;
-    stopBtn.hidden = true;
+    resetStudio();
   });
 })();
 
